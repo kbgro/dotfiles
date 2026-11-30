@@ -46,3 +46,15 @@ vim.keymap.set('n', '<leader>cc', function()
     vim.cmd('copen')
   end
 end, { desc = 'Toggle Quickfix' })
+
+-- Glow, like the `gloww` alias (bash/rc.bash): full window width so wide tables fit.
+-- Aliases don't exist inside :terminal, so the width is passed here.
+vim.keymap.set("n", "<leader>mg", function()
+  local file = vim.fn.shellescape(vim.fn.expand("%:p"))
+  vim.cmd("tabnew") -- own tab: q closes it and you're back on the file
+  -- textoff = number + sign columns, which the terminal can't draw in
+  local w = vim.api.nvim_win_get_width(0) - vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].textoff
+  vim.cmd("terminal glow -w " .. w .. " " .. file)
+  vim.keymap.set("n", "q", "<cmd>bd!<cr>", { buffer = true, desc = "Close Glow preview" })
+end, { desc = "Preview Markdown with Glow" })
+vim.keymap.set("t", "<esc><esc>", "<C-\\><C-n>")
