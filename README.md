@@ -103,7 +103,7 @@ For fall:
 
 `mkdir -p "$HOME/.local/bin" && ln -s "$HOME/dotfiles/fall/bin/fall" "$HOME/.local/bin/fall"`
 
-Install the .NET SDK with `fall install dotnet`. It downloads the pinned .NET 10.0.403 Linux x64 SDK tarball, extracts it under `~/.dotnet`, and configures Bash, Zsh, and POSIX login profiles.
+Install the .NET SDK with `fall install dotnet`. It downloads the latest .NET 10.0 Linux x64 SDK tarball (set `DOTNET_CHANNEL` for another channel, e.g. `DOTNET_CHANNEL=11.0`), extracts it under `~/.dotnet`, and configures Bash, Zsh, and POSIX login profiles.
 
 Install Docker on Debian with `fall install docker`. This adds the current user to Docker's group; log out and back in afterward. Docker group membership grants root-level control of the host.
 

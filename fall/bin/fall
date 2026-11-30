@@ -6,6 +6,7 @@ if ((BASH_VERSINFO[0] < 4)); then
 fi
 
 FALL_DIR="${FALL_DIR:-$HOME/.fall}"
+DOTNET_CHANNEL="${DOTNET_CHANNEL:-10.0}"
 INSTALLED_FILE="$FALL_DIR/installed"
 BUILD_DIR="$FALL_DIR/build"
 
@@ -139,8 +140,20 @@ configure_dotnet_path() {
     done
 }
 
+# Newest SDK on DOTNET_CHANNEL (default 10.0), from Microsoft's release list.
+latest_dotnet_sdk() {
+    curl -fsSL "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$DOTNET_CHANNEL/releases.json" \
+        | sed -n 's/.*"latest-sdk": *"\([^"]*\)".*/\1/p' | head -n 1
+}
+
 install_dotnet() {
-    local version="${PACKAGE_VERSION[dotnet]}" archive url
+    local version archive url
+    version="$(latest_dotnet_sdk)"
+    if [ -z "$version" ]; then
+        echo "Error: Could not find the latest .NET $DOTNET_CHANNEL SDK"
+        return 1
+    fi
+    echo "Installing .NET SDK $version"
     archive="$FALL_DIR/dotnet-sdk-$version-linux-x64.tar.gz"
     url="https://builds.dotnet.microsoft.com/dotnet/Sdk/$version/dotnet-sdk-$version-linux-x64.tar.gz"
     if ! curl -fL "$url" -o "$archive"; then
@@ -299,7 +312,7 @@ PACKAGE_VERSION[alacritty]=latest; PACKAGE_DESCRIPTION[alacritty]='GPU-accelerat
 PACKAGE_VERSION[qemu]=latest; PACKAGE_DESCRIPTION[qemu]='Virtualization tools'; PACKAGE_DEPENDENCIES[qemu]='qemu-kvm,virt-manager'; PACKAGE_CATEGORY[qemu]=virtualization; PACKAGE_INSTALL[qemu]=install_qemu; PACKAGE_REMOVE[qemu]=remove_qemu
 PACKAGE_VERSION[vagrant]=latest; PACKAGE_DESCRIPTION[vagrant]='Vagrant virtualization'; PACKAGE_DEPENDENCIES[vagrant]=vagrant; PACKAGE_CATEGORY[vagrant]=virtualization; PACKAGE_INSTALL[vagrant]=install_vagrant; PACKAGE_REMOVE[vagrant]=remove_vagrant
 PACKAGE_VERSION[qt]=latest; PACKAGE_DESCRIPTION[qt]='Qt development libraries'; PACKAGE_DEPENDENCIES[qt]='libgl1-mesa-dev,libxcb-cursor-dev,openjdk-17-jdk'; PACKAGE_CATEGORY[qt]=framework; PACKAGE_INSTALL[qt]=install_qt; PACKAGE_REMOVE[qt]=remove_qt
-PACKAGE_VERSION[dotnet]=10.0.403; PACKAGE_DESCRIPTION[dotnet]='.NET SDK'; PACKAGE_DEPENDENCIES[dotnet]='curl,tar'; PACKAGE_CATEGORY[dotnet]=language; PACKAGE_INSTALL[dotnet]=install_dotnet; PACKAGE_REMOVE[dotnet]=remove_dotnet; PACKAGE_UPGRADE[dotnet]=upgrade_dotnet
+PACKAGE_VERSION[dotnet]=latest; PACKAGE_DESCRIPTION[dotnet]='.NET SDK'; PACKAGE_DEPENDENCIES[dotnet]='curl,tar'; PACKAGE_CATEGORY[dotnet]=language; PACKAGE_INSTALL[dotnet]=install_dotnet; PACKAGE_REMOVE[dotnet]=remove_dotnet; PACKAGE_UPGRADE[dotnet]=upgrade_dotnet
 PACKAGE_VERSION[docker]=latest; PACKAGE_DESCRIPTION[docker]='Docker Engine and Compose'; PACKAGE_DEPENDENCIES[docker]='ca-certificates,curl,apt'; PACKAGE_CATEGORY[docker]=container; PACKAGE_INSTALL[docker]=install_docker; PACKAGE_REMOVE[docker]=remove_docker; PACKAGE_UPGRADE[docker]=upgrade_docker
 PACKAGE_VERSION[android]=latest; PACKAGE_DESCRIPTION[android]='Android development tools'; PACKAGE_DEPENDENCIES[android]='sdkman,java,kotlin,gradle'; PACKAGE_CATEGORY[android]=mobile; PACKAGE_INSTALL[android]=install_android; PACKAGE_REMOVE[android]=remove_android
 PACKAGE_VERSION[font-nerd]=3.4.0; PACKAGE_DESCRIPTION[font-nerd]='JetBrains Mono Nerd Font'; PACKAGE_DEPENDENCIES[font-nerd]=fonts; PACKAGE_CATEGORY[font-nerd]=font; PACKAGE_INSTALL[font-nerd]=install_font_nerd; PACKAGE_REMOVE[font-nerd]=remove_font_nerd
