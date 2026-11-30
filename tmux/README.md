@@ -4,6 +4,7 @@
 
 - tmh: tmux here, create tmux session in this directory.
 - tmopen: fzf directory and Git worktree picker for tmux.
+- tmbuffer: fzf paste-buffer picker with content search; Enter pastes and `r` renames.
 - azpr: fzf Azure DevOps pull-request picker for tmux.
 - home-size: status-bar size of ~ and free space on /home (red at 95% full).
 
@@ -39,12 +40,18 @@ repositories/worktrees. `prefix+P` opens active Azure DevOps pull requests
 with a live preview. `prefix+g` opens lazygit (`fall install lazygit`) in a
 popup for the current pane's directory. `prefix+s` and `prefix+w` are fzf
 pickers for sessions and for windows across all sessions.
+`prefix+=` opens the buffer picker: Enter pastes the selected buffer into the
+pane that opened the picker, and `r` prompts for a new name. The picker shows
+the buffer name and its first non-empty line; search matches the full content.
+Search is exact text, and matches are highlighted in the preview.
 
 In copy mode (`prefix+[` or mouse scroll) the keys work like vim: `v` starts a
 selection, `Ctrl-v` toggles a block selection, `y` copies to the system
 clipboard and exits.
 
 ### Azure pull requests
+
+Press `l` in the picker to toggle between active PRs and the last 20 merged ones.
 
 `azpr` requires the Azure DevOps extension for Azure CLI and an authenticated
 `az` session. `prefix+P` first asks for a project, then shows its active PRs

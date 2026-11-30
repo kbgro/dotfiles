@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target_pane=${TARGET_PANE:?TARGET_PANE must be set}
+script_path=$(readlink -f -- "$0")
+
+records() {
+    local name content description searchable
+    while IFS= read -r name; do
+        content=$(tmux show-buffer -b "$name" 2>/dev/null) || continue
+        description=$(printf '%s\n' "$content" | awk 'NF { print; exit }')
+        [[ -n "$description" ]] || description='(empty buffer)'
+        description=${description//$'\t'/ }
+        description=${description//$'\r'/ }
+        description=${description:0:100}
+        searchable=${content//$'\n'/ }
+        searchable=${searchable//$'\t'/ }
+        searchable=${searchable//$'\r'/ }
+        printf '%s\t%s\t%s\n' "$name" "$description" "$searchable"
+    done < <(tmux list-buffers -F '#{buffer_name}')
+}
+
+highlight_preview() {
+    local buffer_name=$1 query=$2
+    tmux show-buffer -b "$buffer_name" |
+        perl -CS -e '
+            my $query = shift // "";
+            local $/;
+            my $text = <STDIN> // "";
+            if (length $query) {
+                if ($query =~ /[A-Z]/) {
+                    $text =~ s/(\Q$query\E)/\e[30;103m$1\e[0m/g;
+                } else {
+                    $text =~ s/(\Q$query\E)/\e[30;103m$1\e[0m/gi;
+                }
+            }
+            print $text;
+        ' "$query"
+}
+
+if [[ ${1:-} == --preview ]]; then
+    if [[ -z "${2:-}" ]]; then
+        exit 0
+    fi
+    highlight_preview "$2" "${3:-}"
+    exit 0
+fi
+
+if [[ ${1:-} == --filter-query ]]; then
+    query=${2:-}
+    filter_status=0
+    records | fzf --filter="$query" --delimiter=$'\t' --nth=3 --exact --no-extended || filter_status=$?
+    ((filter_status <= 1)) || exit "$filter_status"
+    exit 0
+fi
+
+selection=$(records |
+    fzf --reverse --border --disabled --delimiter=$'\t' \
+        --with-nth=1,2 --accept-nth=1 \
+        --prompt='Buffers > ' \
+        --header='Search exact buffer text | Enter paste | r rename' \
+        --bind="change:reload('$script_path' --filter-query {q})" \
+        --preview="'$script_path' --preview {1} {q}" \
+        --preview-window='right:60%' \
+        --expect=enter,r) || exit 0
+
+action=${selection%%$'\n'*}
+selected=${selection#*$'\n'}
+[[ -n "$selected" ]] || exit 0
+
+case "$action" in
+    enter)
+        tmux paste-buffer -t "$target_pane" -b "$selected"
+        ;;
+    r)
+        printf 'New buffer name for %s: ' "$selected" >/dev/tty
+        IFS= read -r new_name </dev/tty || exit 0
+        [[ -n "$new_name" ]] || exit 0
+        tmux set-buffer -b "$selected" -n "$new_name"
+        ;;
+esac
