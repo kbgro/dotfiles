@@ -5,6 +5,7 @@ SCRIPT_PATH=$(readlink -f -- "$0")
 PR_FILE=''
 PROJECT=''
 PROMPT='Azure PRs > '
+STATUS=active
 
 usage() {
     cat <<'EOF'
@@ -14,6 +15,7 @@ Pick an active Azure DevOps pull request inside tmux.
 Enter  show details
 m      merge after confirmation
 a      enable auto-complete
+l      toggle active / last 20 merged PRs
 q      cancel
 EOF
 }
@@ -36,8 +38,8 @@ pause() {
 }
 
 list_prs() {
-    az repos pr list --detect false --project "$PROJECT" --status active \
-        --query '[].{id:pullRequestId,title:title,source:sourceRefName,target:targetRefName,status:status,merge:mergeStatus}' \
+    az repos pr list --detect false --project "$PROJECT" --status "$STATUS" --top 20 \
+        --query '[].{id:pullRequestId,title:title,source:sourceRefName,target:targetRefName,status:status,merge:closedDate}' \
         --output tsv
 }
 
@@ -48,7 +50,8 @@ format_prs() {
         [[ -n "$id" ]] || continue
         source=${source#refs/heads/}
         target=${target#refs/heads/}
-        printf '%s\t%-5s %-48s %s -> %s  %s / %s\n' \
+        [[ "$STATUS" == completed ]] && merge=${merge%%.*}
+        printf '%s\t%-5s %-48s %s -> %s  %s %s\n' \
             "$id" "$id" "$title" "$source" "$target" "$status" "$merge"
     done
 }
@@ -104,20 +107,33 @@ confirm() {
     [[ "$answer" =~ ^([yY]|[yY][eE][sS])$ ]]
 }
 
+# Run an update and print a short summary instead of the raw JSON.
+show_result() {
+    local id=$1 out
+    shift
+    if out=$(az repos pr update --detect false --id "$id" "$@" \
+        --query '[status,mergeStatus,title]' --output tsv 2>&1); then
+        mapfile -t f <<< "$out"
+        printf '\nPR %s: %s\nState: %s   Merge: %s\n' "$id" "${f[2]:-}" "${f[0]:-}" "${f[1]:-}"
+        printf '(completed = merged; active = still queued or blocked by policy)\n'
+    else
+        printf '\nFailed:\n%s\n' "$out"
+    fi
+    pause
+}
+
 merge_pr() {
     local id=$1
 
     confirm "Merge PR $id now?" || return 0
-    az repos pr update --detect false --id "$id" --status completed
-    pause
+    show_result "$id" --status completed
 }
 
 enable_autocomplete() {
     local id=$1
 
     confirm "Enable auto-complete for PR $id?" || return 0
-    az repos pr update --detect false --id "$id" --auto-complete true
-    pause
+    show_result "$id" --auto-complete true
 }
 
 pick_project() {
@@ -153,7 +169,7 @@ pick_pr() {
         --layout=reverse --border --prompt="$PROMPT" \
         --preview="$SCRIPT_PATH --preview {1}" \
         --preview-window='right:65%' \
-        --expect=enter,m,a,q <"$PR_FILE" >"$selected_file"; then
+        --expect=enter,m,a,l,q <"$PR_FILE" >"$selected_file"; then
         rm -f -- "$selected_file"
         printf 'No PR selected or selection cancelled.\n' >&2
         return 1
@@ -170,6 +186,7 @@ pick_pr() {
         enter) show_details "$id" ;;
         m) merge_pr "$id" ;;
         a) enable_autocomplete "$id" ;;
+        l) return 10 ;;
         q) ;;
     esac
 }
@@ -194,11 +211,22 @@ main() {
     PR_FILE=$(mktemp)
     trap 'rm -f -- "$PR_FILE"' EXIT
     pick_project || return 0
-    if ! list_prs | format_prs >"$PR_FILE"; then
-        die 'unable to list Azure DevOps pull requests'
-    fi
-    [[ -s "$PR_FILE" ]] || die 'no active Azure DevOps pull requests found'
-    pick_pr || true
+    while :; do
+        if ! list_prs | format_prs >"$PR_FILE"; then
+            die 'unable to list Azure DevOps pull requests'
+        fi
+        if [[ ! -s "$PR_FILE" ]]; then
+            [[ "$STATUS" == active ]] || die 'no Azure DevOps pull requests found'
+            # nothing active: show the merged list instead of exiting
+            STATUS=completed
+            continue
+        fi
+        PROMPT="Azure PRs ($STATUS) > "
+        rc=0
+        pick_pr || rc=$?
+        [[ $rc -eq 10 ]] || return 0
+        [[ "$STATUS" == active ]] && STATUS=completed || STATUS=active
+    done
 }
 
 main "$@"
