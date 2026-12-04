@@ -35,6 +35,11 @@ vim.keymap.set("n", "<leader>rr", function()
   print("Neovim config reloaded")
 end, { desc = "Reload Neovim config" })
 
+-- Vimwiki diary
+--
+vim.keymap.set("n", "<leader>nt", "<cmd>VimwikiMakeDiaryNote<CR>", { desc = "Today's diary note" })
+vim.keymap.set("n", "<leader>ni", "<cmd>VimwikiDiaryIndex<CR>", { desc = "Diary index" })
+
 
 -- quickfix
 --
