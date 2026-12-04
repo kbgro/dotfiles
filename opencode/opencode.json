@@ -57,4 +57,7 @@
             "experimental-*": "ask"
         }
     },
+    "plugins": [
+      "superpowers@git+https://github.com/obra/superpowers.git"
+    ],
 }
