@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+from tmgoal_timing import Client, Timing, foreground_client
+
+
+class TimingTests(unittest.TestCase):
+    def test_switching_clients_closes_one_goal_before_opening_another(self):
+        timing = Timing()
+        timing.advance(100, Client("term1", "4107", 100), 15)
+        timing.advance(104, Client("term1", "4107", 104), 15)
+        timing.advance(108, Client("term2", "local-001", 108), 15)
+        self.assertEqual(timing.spent("4107", 108, 15), 8)
+        self.assertEqual(timing.last_worked("4107"), 104)
+        self.assertEqual(timing.status("local-001"), "Working")
+        timing.advance(112, Client("term2", None, 112), 15)
+        self.assertEqual(timing.spent("local-001", 112, 15), 4)
+        self.assertEqual(timing.status("local-001"), "Paused")
+
+    def test_idle_resume_keeps_unattended_gap_out_of_elapsed_time(self):
+        timing = Timing()
+        timing.advance(100, Client("term1", "4107", 100), 15)
+        timing.advance(104, Client("term1", "4107", 104), 15)
+        timing.advance(121, Client("term1", "4107", 104), 15)
+        self.assertEqual(timing.spent("4107", 121, 15), 19)
+        self.assertEqual(timing.last_worked("4107"), 104)
+        self.assertEqual(timing.status("4107"), "Paused · idle")
+        timing.advance(141, Client("term1", "4107", 141), 15)
+        timing.advance(145, None, 15)
+        self.assertEqual(timing.spent("4107", 145, 15), 23)
+        self.assertEqual(timing.last_worked("4107"), 141)
+
+    def test_late_poll_detects_an_idle_gap_even_if_input_resumed(self):
+        timing = Timing()
+        timing.advance(100, Client("term1", "4107", 100), 15)
+        timing.advance(130, Client("term1", "4107", 130), 15)
+        self.assertEqual(timing.spent("4107", 130, 15), 15)
+        self.assertEqual(timing.status("4107"), "Working")
+
+    def test_restarting_tracker_closes_open_interval_at_last_checkpoint(self):
+        timing = Timing()
+        timing.advance(100, Client("term1", "4107", 100), 15)
+        timing.advance(104, Client("term1", "4107", 104), 15)
+        restored = Timing(timing.data)
+        restored.recover(15)
+        self.assertEqual(restored.spent("4107", 200, 15), 4)
+        self.assertEqual(restored.last_worked("4107"), 104)
+        self.assertEqual(restored.status("4107"), "Paused")
+
+    def test_foreground_selection_includes_ordinary_sessions_and_skips_background_clients(self):
+        rows = "term1\t4107\t105\tattached,focused\nterm2\t\t110\tattached,focused\nterm3\t4108\t115\tattached\n"
+        self.assertEqual(foreground_client(rows), Client("term2", None, 110))
+
+
+if __name__ == "__main__":
+    unittest.main()

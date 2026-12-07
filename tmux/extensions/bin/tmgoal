@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+"""Vimwiki goal pages and tmux sessions."""
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+from tmgoal_docs import share_project_docs
+from tmgoal_project import (base_commit, default_base, existing_worktree, project_for_area,
+                            project_runner, project_tool, projects_directory, provision_worktree,
+                            resolve_project, worktree_environment)
+from tmgoal_timing import Client, Timing, foreground_client, write_text
+
+
+METADATA_PREFIX = "<!-- tmgoal "
+TITLE_SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
+DIARY_HEADING = "### Priorities by project"
+CHECKBOX = re.compile(r"^\s*[-*+] \[([ xX])\] ", re.MULTILINE)
+GOAL_LINK = re.compile(r"\]\(\.\./(goals/(?:local-)?[0-9]+-[a-z0-9-]+/index\.md)\)")
+CLIENT_FORMAT = "#{client_name}\t#{@goal-id}\t#{client_activity}\t#{client_flags}"
+DEFAULT_IDLE_SECONDS = 600
+CHECKPOINT_SECONDS = 5
+
+
+def duration(value):
+    match = re.fullmatch(r"(?:(\d+)h)?\s*(?:(\d+)m)?", value.strip().lower())
+    if match:
+        hours, minutes = (int(part or 0) for part in match.groups())
+        total = hours * 60 + minutes
+        if 0 < total <= 525_600:
+            return total
+    raise ValueError("Use a positive duration up to one year, such as 6h, 45m, or 1h 30m.")
+
+
+def display_duration(minutes):
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    parts = []
+    for value, unit in ((days, "d"), (hours, "h"), (minutes, "m")):
+        if value:
+            parts.append(f"{value}{unit}")
+    return " ".join(parts) or "0m"
+
+
+def display_elapsed(seconds):
+    return f"{seconds}s" if 0 < seconds < 60 else display_duration(seconds // 60)
+
+
+def display_last_worked(seconds):
+    if seconds is None:
+        return "Never"
+    if seconds < 10:
+        return "Just now"
+    return f"{display_elapsed(seconds)} ago"
+
+
+@dataclass
+class Goal:
+    page: Path
+    metadata: dict
+    body: str
+
+    @classmethod
+    def read(cls, page):
+        header, _, body = page.read_text(encoding="utf-8").partition("\n")
+        if not header.startswith(METADATA_PREFIX):
+            return None
+        try:
+            metadata = json.loads(header.removeprefix(METADATA_PREFIX).removesuffix(" -->"))
+            datetime.fromisoformat(metadata["deadline"])
+            int(metadata["budget_minutes"])
+            if not isinstance(metadata["id"], str) or not isinstance(metadata["area"], str):
+                raise ValueError("Invalid goal ID or area")
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"Invalid goal metadata in {page}") from error
+        return cls(page, metadata, body)
+
+    @property
+    def id(self):
+        return self.metadata["id"]
+
+    @property
+    def title(self):
+        heading = re.search(r"^# (.+)$", self.body, re.MULTILINE)
+        return heading[1].strip() if heading else self.page.parent.name
+
+    @property
+    def completed_on(self):
+        return self.metadata.get("completed_on")
+
+    def save(self):
+        metadata = json.dumps(self.metadata, ensure_ascii=False).replace("--", r"\u002d\u002d")
+        write_text(self.page, f"{METADATA_PREFIX}{metadata} -->\n{self.body}")
+
+    def due(self, now):
+        seconds = (datetime.fromisoformat(self.metadata["deadline"]) - now).total_seconds()
+        if self.completed_on:
+            return "-"
+        if seconds <= 0:
+            return f"Overdue {display_duration(int(-seconds // 60))}"
+        return display_duration(int((seconds + 59.999) // 60))
+
+    @property
+    def progress(self):
+        steps = CHECKBOX.findall(self.body)
+        if steps:
+            return f"{sum(step != ' ' for step in steps)}/{len(steps)}"
+        return "-"
+
+
+class Wiki:
+    def __init__(self, root):
+        self.root = root
+        self.goals = root / "goals"
+        self.timing_path = self.goals / ".timing.json"
+
+    @contextmanager
+    def locked(self):
+        if not self.root.is_dir():
+            raise ValueError(f"Vimwiki folder does not exist: {self.root}")
+        self.goals.mkdir(exist_ok=True)
+        with (self.goals / ".tmgoal.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def all_goals(self):
+        goals = {}
+        for page in sorted(self.goals.glob("*/index.md")):
+            goal = Goal.read(page)
+            if goal:
+                if goal.id in goals:
+                    raise ValueError(f"Multiple goal pages use ID {goal.id}.")
+                goals[goal.id] = goal
+        return goals
+
+    def find_goal(self, goal_id):
+        if not re.fullmatch(r"(?:local-)?[0-9]+", goal_id):
+            return None
+        page = next(self.goals.glob(f"{goal_id}-*/index.md"), None)
+        if page is None:
+            return None
+        try:
+            goal = Goal.read(page)
+        except FileNotFoundError:
+            return None
+        return goal if goal is not None and goal.id == goal_id else None
+
+    def is_open(self, goal_id):
+        try:
+            goal = self.find_goal(goal_id)
+        except ValueError:
+            return False
+        return goal is not None and not goal.completed_on
+
+    def today_counts(self, day):
+        diary = self.root / "diary" / f"{day}.md"
+        try:
+            links = set(GOAL_LINK.findall(diary.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return 0, 0
+        done = total = 0
+        for path in links:
+            try:
+                goal = Goal.read(self.root / path)
+            except (FileNotFoundError, ValueError):
+                continue
+            if goal:
+                total += 1
+                done += bool(goal.completed_on)
+        return done, total
+
+    def read_timing(self, now):
+        timing = Timing.read(self.timing_path)
+        idle = timing.data.get("idle_seconds", DEFAULT_IDLE_SECONDS)
+        if timing.active and now - timing.data.get("observed", 0) > 2 * CHECKPOINT_SECONDS:
+            timing.recover(idle)
+        return timing, idle
+
+    def add(self, title, area, due, budget, done_when, ado_id):
+        title, area, done_when = (value.strip() for value in (title, area, done_when))
+        if any(not value or not value.isprintable() for value in (title, area, done_when)):
+            raise ValueError("Title, area, and completion criteria must each be one non-empty line.")
+        if ado_id and not re.fullmatch(r"[1-9][0-9]*", ado_id):
+            raise ValueError("An ADO item ID must be a positive integer.")
+        budget_minutes = duration(budget)
+        deadline = datetime.now().astimezone() + timedelta(minutes=duration(due))
+        goals = self.all_goals()
+        local_ids = [int(goal_id[6:]) for goal_id in goals if re.fullmatch(r"local-\d+", goal_id)]
+        goal_id = ado_id or f"local-{max(local_ids, default=0) + 1:03d}"
+        if goal_id in goals:
+            raise ValueError(f"Goal {goal_id} already exists.")
+        slug = TITLE_SLUG_PATTERN.sub("-", title.lower()).strip("-")[:72].rstrip("-")
+        folder = self.goals / f"{goal_id}-{slug or 'goal'}"
+        folder.mkdir()
+        goal = Goal(folder / "index.md",
+                    {"id": goal_id, "area": area, "deadline": deadline.isoformat(timespec="seconds"),
+                     "budget_minutes": budget_minutes},
+                    f"\n# {title}\n\n## Done when\n\n{done_when}\n\n## Checklist\n\n## Notes\n")
+        goal.save()
+        return goal
+
+    def link_goals(self, day, goals):
+        if not goals:
+            return
+        page = self.root / "diary" / f"{day}.md"
+        if not page.exists():
+            page.parent.mkdir(exist_ok=True)
+            docs_config = Path(__file__).resolve().parents[3] / "nvim/lua/configs/docs.lua"
+            # Use the same template that Vimwiki loads when opening a dated diary note.
+            subprocess.run(
+                ["nvim", "--headless", "-u", "NONE", "-i", "NONE", "-n",
+                 "--cmd", "lua dofile(vim.env.TMGOAL_DOCS_CONFIG)",
+                 "-c", "silent write", "-c", "qa!", "--", str(page)],
+                env={**os.environ, "VIMWIKI_PATH": str(self.root),
+                     "TMGOAL_DOCS_CONFIG": str(docs_config)},
+                check=True, capture_output=True, text=True,
+            )
+        text = page.read_text(encoding="utf-8")
+        links = []
+        for goal in goals:
+            path = goal.page.relative_to(self.root)
+            destination = f"../{path.as_posix()}"
+            if f"]({destination})" in text:
+                continue
+            label = f"{goal.metadata['area']} — {goal.title}"
+            label = re.sub(r"([\\\[\]])", r"\\\1", label)
+            links.append(f"- [{label}]({destination})")
+        if not links:
+            return
+        lines = text.split("\n")
+        if DIARY_HEADING in lines:
+            start = lines.index(DIARY_HEADING) + 1
+            end = next((i for i in range(start, len(lines))
+                        if re.match(r"^#{1,3} ", lines[i])), len(lines))
+            while end > start and not lines[end - 1].strip():
+                end -= 1
+            lines[end:end] = ["", *links]
+            result = "\n".join(lines)
+            if not result.endswith("\n"):
+                result += "\n"
+        else:
+            result = f"{text.rstrip()}\n\n{DIARY_HEADING}\n\n" + "\n".join(links) + "\n"
+        write_text(page, result)
+
+    def today(self, day):
+        goals = list(self.all_goals().values())
+        open_goals = [goal for goal in goals if not goal.completed_on]
+        self.link_goals(day, open_goals)
+        open_goals.sort(key=lambda goal: datetime.fromisoformat(goal.metadata["deadline"]))
+        return open_goals + [goal for goal in goals if goal.completed_on == str(day)]
+
+
+def goal_sessions(tmux):
+    result = subprocess.run(
+        [*tmux, "list-sessions", "-F", "#{session_id}\t#{session_name}\t#{@goal-id}"],
+        capture_output=True, text=True,
+    )
+    return [line.split("\t", 2) for line in result.stdout.splitlines()]
+
+
+def configure_goal_session(tmux, target, goal_id):
+    subprocess.run(
+        [*tmux, "set-option", "-t", target, "@goal-id", goal_id, ";",
+         "set-option", "-t", target, "status", "2"],
+        check=True, capture_output=True, text=True,
+    )
+
+
+def install_status(wiki, socket):
+    tmux = ["tmux", "-S", socket] if socket else ["tmux"]
+    goals = wiki.all_goals()
+    by_session = {f"goals/{goal.page.parent.name}": goal for goal in goals.values()}
+    for target, name, goal_id in goal_sessions(tmux):
+        # Session snapshots restore names and layouts, then this restores the goal tag.
+        goal = goals.get(goal_id) if goal_id else by_session.get(name)
+        if goal:
+            configure_goal_session(tmux, target, goal.id)
+
+
+def goal_project(wiki, goal):
+    return goal.metadata.get("project") or project_for_area(goal.metadata["area"], wiki.root)
+
+
+def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=None, interactive=False):
+    project = project or goal_project(wiki, goal)
+    goal_dir = goal.page.parent
+    pending = goal_dir / ".worktree-setup"
+    if project is not None:
+        project = resolve_project(project, wiki.root)
+    checkout = existing_worktree(project, goal.id) if project is not None else None
+    needs_popup = project is None or pending.exists() or (checkout is None and base is None)
+    if interactive and client and not sys.stdin.isatty() and needs_popup:
+        tmux = ["tmux", "-S", socket] if socket else ["tmux"]
+        args = [sys.executable, str(Path(__file__).resolve()), "open-code", goal.id,
+                "--prompt-project", "--client", client]
+        if socket:
+            args.extend(("--socket", socket))
+        if project is not None:
+            args.extend(("--project", str(project)))
+        if base is not None:
+            args.append(f"--base={base}")
+        subprocess.run([*tmux, "display-popup", "-E", "-E", "-c", client, shlex.join(args)], check=True)
+        return True
+
+    if project is None:
+        if not interactive:
+            raise ValueError("No project is associated with this goal. Set one with --project.")
+        answer = input("Project folder or name (blank to cancel): ").strip()
+        if not answer:
+            return False
+        project = resolve_project(answer, wiki.root)
+        checkout = existing_worktree(project, goal.id)
+    if checkout is None and base is None and not pending.exists():
+        if not interactive:
+            raise ValueError("This goal has no worktree. Pass --base with a branch or commit to create one.")
+        suggested = default_base(project, goal.id)
+        base = input(f"Start worktree from [{suggested}] (Ctrl+C to cancel): ").strip() or suggested
+
+    with (goal_dir / ".worktree.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        checkout = existing_worktree(project, goal.id)
+        retrying = pending.exists()
+        if checkout is None or retrying:
+            command = project_tool(project)
+            if retrying:
+                if command is None:
+                    raise ValueError(f"Restore the project tool for {project.name} to finish worktree setup.")
+                commit = pending.read_text().strip()
+            else:
+                if base is None:
+                    raise ValueError("The worktree disappeared. Open code again to recreate it.")
+                commit = base_commit(project, base)
+
+        saved_project = os.path.relpath(project, projects_directory(wiki.root).resolve())
+        with wiki.locked():
+            goal = wiki.find_goal(goal.id)
+            if goal is None:
+                raise ValueError("The goal disappeared while opening code.")
+            previous = goal.metadata.get("project")
+            if previous and previous != saved_project:
+                raise ValueError(f"This goal already uses project {previous}.")
+            if previous != saved_project:
+                goal.metadata["project"] = saved_project
+                goal.save()
+
+        if checkout is None or retrying:
+            if command is not None and not retrying:
+                write_text(pending, f"{commit}\n")
+            if interactive:
+                print("Finishing worktree setup…" if retrying else "Creating goal worktree…", flush=True)
+            checkout = provision_worktree(project, goal.id, goal_dir, commit, command)
+            pending.unlink(missing_ok=True)
+        with wiki.locked():
+            open_goal(wiki, goal, client=client, socket=socket, project=project, checkout=checkout)
+    return True
+
+
+def open_goal_editor(tmux, session, goal, editor, checkout):
+    if checkout is None:
+        name, option = "notes", "@goal-notes-path"
+        directory, path, argument = goal.page.parent, goal.page, str(goal.page)
+    else:
+        name, option = "code", "@goal-code-path"
+        directory, path, argument = checkout, checkout, "."
+
+    windows = subprocess.run(
+        [*tmux, "list-windows", "-t", session, "-F", f"#{{window_id}}\t#{{{option}}}"],
+        check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    for line in windows:
+        window, _, existing_path = line.partition("\t")
+        if existing_path == str(path):
+            return window
+
+    result = subprocess.run(
+        [*tmux, "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"{session}:",
+         "-n", name, "-c", str(directory), *editor, argument],
+        check=True, capture_output=True, text=True,
+    )
+    window = result.stdout.strip()
+    subprocess.run(
+        [*tmux, "set-option", "-w", "-t", window, option, str(path)],
+        check=True, capture_output=True, text=True,
+    )
+    return window
+
+
+def ensure_goal_session(tmux, goal):
+    sessions = goal_sessions(tmux)
+    name = f"goals/{goal.page.parent.name}"
+    target = next((target for target, _, goal_id in sessions if goal_id == goal.id), None)
+    if target is None:
+        for existing_target, existing_name, existing_id in sessions:
+            if existing_name == name:
+                if existing_id:
+                    raise ValueError(f"The session {name} belongs to goal {existing_id}.")
+                target = existing_target
+                break
+    if target is None:
+        created = subprocess.run(
+            [*tmux, "new-session", "-d", "-P", "-F", "#{session_id}", "-s", name,
+             "-n", "goal", "-c", str(goal.page.parent)],
+            check=True, capture_output=True, text=True,
+        )
+        target = created.stdout.strip()
+    configure_goal_session(tmux, target, goal.id)
+    return target
+
+
+def open_goal(wiki, goal, client=None, socket=None, edit=False, project=None, checkout=None):
+    docs_checkout = checkout
+    if project is None:
+        project = goal_project(wiki, goal)
+        if project is not None:
+            project = resolve_project(project, wiki.root)
+            if not (goal.page.parent / ".worktree-setup").exists():
+                docs_checkout = existing_worktree(project, goal.id)
+    if project is not None:
+        share_goal_docs(wiki, goal, project, docs_checkout)
+
+    tmux = ["tmux", "-S", socket, "-f", "/dev/null"] if socket else ["tmux"]
+    target = ensure_goal_session(tmux, goal)
+    if edit or checkout is not None:
+        editor = shlex.split(os.environ.get("TMGOAL_EDITOR", "nvim")) or ["nvim"]
+        window = open_goal_editor(tmux, target, goal, editor, checkout)
+        target = f"{target}:{window}"
+    if client:
+        subprocess.run([*tmux, "switch-client", "-c", client, "-t", target],
+                       check=True, capture_output=True, text=True)
+
+
+def share_goal_docs(wiki, goal, project, checkout):
+    folders = (goal.page.parent,) if checkout is None else (goal.page.parent, checkout)
+    share_project_docs(wiki.root, project, *folders)
+
+
+def open_goal_shell(wiki, goal, client, socket):
+    project = goal_project(wiki, goal)
+    if project is None:
+        raise ValueError("Use Alt+E to associate a project with this goal first.")
+    project = resolve_project(project, wiki.root)
+    checkout = existing_worktree(project, goal.id)
+    if checkout is None or (goal.page.parent / ".worktree-setup").exists():
+        raise ValueError("Use Alt+E to finish setting up this goal's worktree first.")
+    share_goal_docs(wiki, goal, project, checkout)
+
+    tmux = ["tmux", "-S", socket, "-f", "/dev/null"] if socket else ["tmux"]
+    session = ensure_goal_session(tmux, goal)
+    window = subprocess.check_output(
+        [*tmux, "new-window", "-d", "-P", "-F", "#{window_id}",
+         "-t", f"{session}:", "-n", "shell", "-c", str(checkout)], text=True,
+    ).strip()
+    if client:
+        subprocess.run([*tmux, "switch-client", "-c", client, "-t", f"{session}:{window}"],
+                       check=True, capture_output=True, text=True)
+
+
+def run_goal_project(wiki, goal, client, socket):
+    project = goal_project(wiki, goal)
+    if project is None:
+        raise ValueError("Use Alt+E to associate a project with this goal first.")
+    project = resolve_project(project, wiki.root)
+    command = project_runner(project)
+    if command is None:
+        raise ValueError(f"No Run tool configured for {project.name}.")
+    checkout = existing_worktree(project, goal.id)
+    if checkout is None or (goal.page.parent / ".worktree-setup").exists():
+        raise ValueError("Use Alt+E to finish setting up this goal's worktree first.")
+    share_goal_docs(wiki, goal, project, checkout)
+
+    tmux = ["tmux", "-S", socket, "-f", "/dev/null"] if socket else ["tmux"]
+    session = ensure_goal_session(tmux, goal)
+    windows = subprocess.check_output(
+        [*tmux, "list-windows", "-t", session, "-F", "#{window_id} #{@goal-run-pane}"],
+        text=True,
+    )
+    window, pane = next((line.split() for line in windows.splitlines() if len(line.split()) == 2),
+                        (None, None))
+    state = subprocess.run(
+        [*tmux, "display-message", "-p", "-t", pane, "#{pane_dead}"],
+        capture_output=True, text=True,
+    ).stdout.strip() if pane else ""
+    new_pane = not state
+    if new_pane:
+        window, pane = subprocess.check_output(
+            [*tmux, "new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}",
+             "-t", f"{session}:", "-n", "run", "-c", str(checkout), "exec sleep infinity"], text=True,
+        ).split()
+        subprocess.run([*tmux, "set-option", "-w", "-t", window, "remain-on-exit", "on", ";",
+                        "set-option", "-w", "-t", window, "@goal-run-pane", pane], check=True)
+    if client:
+        subprocess.run([*tmux, "switch-client", "-c", client, "-t", f"{session}:{window}"],
+                       check=True, capture_output=True, text=True)
+    if new_pane or state == "1":
+        env = worktree_environment(project, checkout, goal.page.parent)
+        env["TMGOAL_GOAL_ID"] = goal.id
+        argv = [goal.id if arg == "{goal_id}" else arg for arg in command]
+        launch = [*tmux, "respawn-pane"]
+        if new_pane:
+            launch.append("-k")
+        launch.extend(("-t", pane, "-c", str(checkout)))
+        for key, value in env.items():
+            launch.extend(("-e", f"{key}={value}"))
+        subprocess.run([*launch, f"exec {shlex.join(argv)}"], check=True)
+
+
+def track(wiki, socket):
+    idle = int(os.environ.get("TMGOAL_IDLE_SECONDS", DEFAULT_IDLE_SECONDS))
+    if idle < 1:
+        raise ValueError("TMGOAL_IDLE_SECONDS must be a positive number of seconds.")
+    with wiki.locked():
+        pass
+    with (wiki.goals / ".tracker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        timing = Timing.read(wiki.timing_path)
+        timing.recover(timing.data.get("idle_seconds", idle))
+        tmux = ["tmux", "-S", socket] if socket else ["tmux"]
+        previous_client = None
+        last_saved = 0
+        while True:
+            clients = subprocess.run([*tmux, "list-clients", "-F", CLIENT_FORMAT],
+                                     capture_output=True, text=True)
+            now = int(time.time())
+            if clients.returncode:
+                timing.advance(now, None, idle)
+                timing.save(wiki.timing_path)
+                return
+            foreground = foreground_client(clients.stdout, previous_client)
+            previous_client = foreground.name if foreground else None
+            if foreground and foreground.goal and not wiki.is_open(foreground.goal):
+                foreground = Client(foreground.name, None, foreground.activity)
+            previous_active = dict(timing.active or {})
+            previous_idle = timing.data.get("idle_goal")
+            timing.advance(now, foreground, idle)
+            status_changed = previous_active != (timing.active or {}) or previous_idle != timing.data.get("idle_goal")
+            checkpoint_due = timing.active and now - last_saved >= CHECKPOINT_SECONDS
+            if status_changed or not last_saved or checkpoint_due:
+                timing.save(wiki.timing_path)
+                last_saved = now
+            time.sleep(1)
+
+
+def goal_timing(goal, timing, now, idle):
+    status = "Done" if goal.completed_on else timing.status(goal.id)
+    spent = timing.spent(goal.id, now, idle)
+    last = timing.last_worked(goal.id)
+    return status, spent, display_last_worked(now - last if last is not None else None)
+
+
+def shorten_path(path, limit):
+    if len(path) <= limit:
+        return path
+    return f"…{path[-(limit - 1):]}" if limit > 1 else "…"
+
+
+def goal_status_row(wiki, goal_id, styled=False, code_dir="", width=0):
+    goal = wiki.find_goal(goal_id)
+    if goal is None:
+        return
+    now = datetime.now().astimezone()
+    now_seconds = int(now.timestamp())
+    timing, idle = wiki.read_timing(now_seconds)
+    status, spent, _ = goal_timing(goal, timing, now_seconds, idle)
+    marker, state_color = {
+        "Working": ("●", "colour10"),
+        "Paused · idle": ("◌", "yellow"),
+        "Paused": ("○", "colour250"),
+        "Done": ("✓", "colour10"),
+        "Todo": ("○", "colour14"),
+    }[status]
+    if status == "Working":
+        started = datetime.fromtimestamp(timing.active["start"]).strftime("%H:%M")
+        status += f" since {started}"
+    due = goal.due(now)
+    due_label = due if due.startswith("Overdue") else f"Due in {due}"
+    budget = goal.metadata["budget_minutes"]
+    elapsed = display_elapsed(spent)
+    if styled:
+        minutes, seconds = divmod(spent, 60)
+        elapsed = f"{display_duration(minutes)} {seconds:02d}s"
+    spent_label = f"Spent {elapsed} / {display_duration(budget)}"
+    done, total = wiki.today_counts(now.date())
+    if not styled:
+        parts = [status]
+        if not goal.completed_on:
+            parts.append(due_label)
+        parts.extend((spent_label, f"{done}/{total} done today"))
+        print(" " + " | ".join(parts))
+        return
+
+    parts = [f"#[fg={state_color},bold]{marker} {status}#[nobold]"]
+    if not goal.completed_on:
+        due_color = "colour203" if due.startswith("Overdue") else "yellow"
+        parts.append(f"#[fg={due_color}]\uf017  {due_label}")
+    fill = min(8, round(8 * spent / (budget * 60)))
+    budget_color = "colour203" if spent > budget * 60 else "colour51"
+    meter = f"#[fg={budget_color}]{'━' * fill}#[fg=colour240]{'─' * (8 - fill)}"
+    parts.append(f"#[fg={budget_color}]\uf252  {spent_label}")
+    separator = "#[fg=colour245]  │  "
+    left = separator.join(parts) + f"  {meter}"
+    if code_dir:
+        label, color = "Code", "colour51"
+        directory = Path(code_dir)
+    else:
+        label, color = "Notes", "colour14"
+        directory = goal.page.parent
+    path = "".join(char if char.isprintable() else "?" for char in str(directory))
+    count_suffix = " done today"
+    visible_left = len(re.sub(r"#\[[^\]]*\]", "", left))
+    right_overhead = len(f"  \uf046  {done}/{total}  [{label} ]")
+    if width and visible_left + right_overhead + len(count_suffix) + len(path) > width:
+        left = "#[fg=colour245] │ ".join(parts)
+        count_suffix = ""
+        available = width - len(re.sub(r"#\[[^\]]*\]", "", left)) - right_overhead
+        path = shorten_path(path, available)
+    path = path.replace("#", "##")
+    print(f"{left}#[align=right,fg=colour14,bold]  \uf046  {done}/{total}"
+          f"#[fg=colour250,nobold]{count_suffix}  #[fg={color}][{label} {path}]")
+
+
+def choose(goals, timing, idle):
+    header = "Ctrl+N Add   Enter Open session   Ctrl+E Edit goal   Alt+E Open code   Ctrl+D Mark done"
+    columns = (f"{'STATUS':<14} {'AREA':<13} {'DUE':<15} {'SPENT / BUDGET':<18} "
+               f"{'LAST WORKED':<13} {'STEPS':<5} GOAL")
+    now = datetime.now().astimezone()
+    now_seconds = int(now.timestamp())
+    rows = []
+    for goal in goals:
+        status, spent, last = goal_timing(goal, timing, now_seconds, idle)
+        budget = display_duration(goal.metadata["budget_minutes"])
+        used = f"{display_elapsed(spent)} / {budget}"
+        row = (f"{status:<14} {goal.metadata['area'][:13]:<13} {goal.due(now):<15} "
+               f"{used:<18} {last:<13} {goal.progress:<5} {goal.title}")
+        rows.append(f"{goal.id}\t{goal.page}\t{row}")
+    result = subprocess.run(
+        ["fzf", "--layout=reverse", "--border", "--no-multi", "--prompt=Goals > ",
+         "--delimiter=\t", "--with-nth=3..", "--expect=enter,ctrl-n,ctrl-e,alt-e,ctrl-d",
+         f"--header={header}\n{columns}", "--preview=sed '1,2d' -- {2}",
+         "--preview-window=down:40%:wrap"],
+        input="\n".join(rows) + ("\n" if rows else ""), capture_output=True, text=True,
+    )
+    key, _, selected = result.stdout.partition("\n")
+    if key == "ctrl-n" and result.returncode in (0, 1):
+        return key, None
+    if result.returncode:
+        if result.returncode in (1, 130):
+            return "", None
+        raise ValueError(result.stderr.strip() or "fzf could not open the goal picker.")
+    return key, selected.split("\t", 1)[0] if "\t" in selected else None
+
+
+def add_interactive(wiki, day):
+    title = input("Goal title (blank to cancel): ").strip()
+    if not title:
+        return
+    area = input("Project or area [General]: ").strip() or "General"
+    ado_id = input("ADO item ID (blank for local): ").strip()
+    done_when = input("Done when: ")
+    due = input("Due in [6h]: ").strip() or "6h"
+    budget = input("Time budget [1h]: ").strip() or "1h"
+    with wiki.locked():
+        goal = wiki.add(title, area, due, budget, done_when, ado_id)
+        wiki.link_goals(day, [goal])
+
+
+def picker(wiki, client):
+    while True:
+        day = date.today()
+        try:
+            with wiki.locked():
+                goals = wiki.today(day)
+            timing, idle = wiki.read_timing(int(time.time()))
+            key, goal_id = choose(goals, timing, idle)
+            if key == "ctrl-n":
+                add_interactive(wiki, day)
+                continue
+            if not goal_id:
+                return
+            if key == "alt-e":
+                selected = next(goal for goal in goals if goal.id == goal_id)
+                if open_goal_code(wiki, selected, client=client, interactive=True):
+                    return
+                continue
+            with wiki.locked():
+                goal = wiki.all_goals()[goal_id]
+                if key == "ctrl-d":
+                    goal.metadata.setdefault("completed_on", str(day))
+                    goal.save()
+                    continue
+                open_goal(wiki, goal, client=client, edit=key == "ctrl-e")
+            return
+        except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+            print(error.stderr.strip() if getattr(error, "stderr", None) else error, file=sys.stderr)
+            input("Press Enter to return to Goals.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    popup = commands.add_parser("picker")
+    popup.add_argument("--client", default=os.environ.get("POPUP_CLIENT"))
+    tracker = commands.add_parser("track")
+    tracker.add_argument("--socket")
+    status = commands.add_parser("status")
+    status.add_argument("id")
+    status.add_argument("--styled", action="store_true")
+    status.add_argument("--code-dir", default="")
+    status.add_argument("--width", type=int, default=0)
+    commands.add_parser("todo-count")
+    installer = commands.add_parser("install-status")
+    installer.add_argument("--socket")
+    add = commands.add_parser("add")
+    add.add_argument("title")
+    add.add_argument("--id")
+    add.add_argument("--area", default="General")
+    for field in ("due", "budget", "done-when"):
+        add.add_argument(f"--{field}", required=True)
+    listing = commands.add_parser("list")
+    listing.add_argument("--date", type=date.fromisoformat, default=date.today())
+    done = commands.add_parser("done")
+    done.add_argument("id")
+    for command in ("open", "open-notes", "open-code", "open-shell", "run"):
+        launch = commands.add_parser(command)
+        launch.add_argument("id")
+        launch.add_argument("--client")
+        launch.add_argument("--socket", help=argparse.SUPPRESS)
+        if command == "open-code":
+            launch.add_argument("--project")
+            launch.add_argument("--base")
+            launch.add_argument("--prompt-project", action="store_true")
+    args = parser.parse_args()
+    wiki = Wiki(Path(os.environ.get("VIMWIKI_PATH", "~/docs")).expanduser().resolve())
+    if args.command == "picker":
+        picker(wiki, args.client)
+        return
+    if args.command == "track":
+        track(wiki, args.socket)
+        return
+    if args.command == "status":
+        goal_status_row(wiki, args.id, styled=args.styled, code_dir=args.code_dir, width=args.width)
+        return
+    if args.command == "todo-count":
+        count = sum(not goal.completed_on for goal in wiki.all_goals().values())
+        color = "colour14" if count else "colour245"
+        label = "goal" if count == 1 else "goals"
+        print(f"#[fg={color}]\uf096 {count} open {label} ")
+        return
+    if args.command == "install-status":
+        install_status(wiki, args.socket)
+        return
+    if args.command == "open-code":
+        goal = wiki.find_goal(args.id)
+        if goal is None:
+            raise ValueError(f"No goal with ID {args.id}.")
+        open_goal_code(wiki, goal, client=args.client, socket=args.socket, project=args.project,
+                       base=args.base, interactive=args.prompt_project)
+        return
+    with wiki.locked():
+        if args.command == "add":
+            goal = wiki.add(args.title, args.area, args.due, args.budget, args.done_when, args.id)
+            wiki.link_goals(date.today(), [goal])
+            print(goal.page)
+        elif args.command == "list":
+            now = datetime.now().astimezone()
+            now_seconds = int(now.timestamp())
+            timing, idle = wiki.read_timing(now_seconds)
+            for goal in wiki.today(args.date):
+                status, spent, last = goal_timing(goal, timing, now_seconds, idle)
+                budget = display_duration(goal.metadata["budget_minutes"])
+                used = f"{display_elapsed(spent)} / {budget}"
+                print(f"{goal.id}\t{goal.title}\t{status}\t{goal.due(now)}\t{used}\t{last}")
+        else:
+            goal = wiki.all_goals().get(args.id)
+            if goal is None:
+                raise ValueError(f"No goal with ID {args.id}.")
+            if args.command == "done":
+                goal.metadata.setdefault("completed_on", str(date.today()))
+                goal.save()
+            elif args.command == "run":
+                run_goal_project(wiki, goal, args.client, args.socket)
+            elif args.command == "open-shell":
+                open_goal_shell(wiki, goal, args.client, args.socket)
+            else:
+                open_goal(wiki, goal, client=args.client, socket=args.socket,
+                          edit=args.command == "open-notes")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit(130)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(getattr(error, "stderr", None) or str(error))

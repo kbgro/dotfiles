@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Use the goal checkout's tmux config with disposable state and a separate server.
+set -euo pipefail
+checkout=${TMGOAL_WORKTREE:?Open a dotfiles goal worktree first}
+config=$checkout/tmux/tmux.conf
+[[ -f $config ]] || { printf 'No tmux config at %s\n' "$config" >&2; exit 1; }
+preview=$(mktemp -d /tmp/tmgoal-preview.XXXXXXXX)
+
+cleanup() {
+    env -u TMUX -u TMUX_PANE TMUX_TMPDIR="$preview" tmux -L default kill-server 2>/dev/null || true
+    rm -rf -- "$preview"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "$preview/home/.config/tmux" "$preview/wiki" "$preview/runtime"
+chmod 700 "$preview/runtime"
+ln -s -- "$checkout" "$preview/home/dotfiles"
+ln -s -- "$config" "$preview/home/.config/tmux/tmux.conf"
+
+env -u TMUX -u TMUX_PANE -u TMGOAL_PROJECT_TOOLS_FILE -u TMGOAL_PROJECT_RUNNERS_FILE \
+    HOME="$preview/home" TMUX_TMPDIR="$preview" \
+    XDG_CONFIG_HOME="$preview/home/.config" XDG_STATE_HOME="$preview/state" \
+    XDG_CACHE_HOME="$preview/cache" XDG_DATA_HOME="$preview/data" XDG_RUNTIME_DIR="$preview/runtime" \
+    VIMWIKI_PATH="$preview/wiki" TMGOAL_PROJECTS_DIR="$preview/projects" \
+    tmux -L default -f "$config" new-session -s preview -c "$checkout"

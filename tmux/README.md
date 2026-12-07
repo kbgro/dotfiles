@@ -2,11 +2,107 @@
 
 ## Extensions
 
+- tmgoal: Vimwiki goal picker and resumable goal sessions (`prefix+O`).
 - tmh: tmux here, create tmux session in this directory.
 - tmopen: fzf directory and Git worktree picker for tmux.
 - tmbuffer: fzf paste-buffer picker with content search; Enter pastes and `r` renames.
 - azpr: fzf Azure DevOps pull-request picker for tmux.
 - home-size: status-bar size of ~ and free space on /home (red at 95% full).
+
+### Vimwiki goals
+
+`prefix+O` opens the Goals picker. Press `Ctrl+n` to add a goal with a deadline
+such as `6h`, a budget such as `1h`, and an optional Azure DevOps item ID.
+`Enter` opens or resumes the goal's tmux session. `Ctrl+e` opens the goal page,
+`Alt+e` opens its code, and `Ctrl+d` marks the goal done. The editor defaults
+to Neovim and can be changed with `TMGOAL_EDITOR`.
+
+Inside a goal session, press `Alt+e` for code or `Alt+n` for notes.
+Both shortcuts reuse their editor window. `Alt+e` asks for a project folder
+if one cannot be inferred. Outside goal sessions, tmux passes both keys to
+the active application.
+
+Press `Alt+c` inside a goal session to open a new shell in its worktree.
+Use `Alt+e` first if the worktree still needs to be set up.
+
+Press `Alt+r` inside a goal session to run its project tool from the goal's
+existing worktree. The `run` window keeps the output after the command exits.
+Press `Alt+r` again to rerun it in the same window or return to it while
+the command is still running.
+
+For code, the picker matches the goal's area to a Git checkout under
+`TMGOAL_PROJECTS_DIR` or asks for the project folder. The default project
+directory is `Projects` beside the wiki directory. The picker remembers the
+project and reuses its registered `<project>-wt/<goal-id>` worktree. If the
+worktree is missing, `Alt+e` asks for a starting branch or commit. It suggests
+the remote default branch if known, or `HEAD` otherwise. The plain Git path
+creates a branch named `goals/<goal-id>`. From a script, use
+`tmgoal open-code <goal-id> --base <ref>` to supply the starting point.
+
+Projects can provide their own provisioning command in
+`${XDG_CONFIG_HOME:-~/.config}/tmgoal/project-tools.json`. Keys match the
+checkout directory name. Values are command argument arrays, such as
+`{"ExampleApp": ["example-tool", "new", "--goal"]}`. The command runs from
+the main checkout with the goal ID and resolved starting commit appended.
+It receives `TMGOAL_PROJECT_DIR`, `TMGOAL_WORKTREE`, and `TMGOAL_GOAL_DIR`.
+It must provision the specified registered worktree and return success before
+the picker opens it. Press `Alt+e` again to retry a failed setup. To override
+the configuration location, set `TMGOAL_PROJECT_TOOLS_FILE`.
+
+Run commands are configured independently in
+`${XDG_CONFIG_HOME:-~/.config}/tmgoal/project-runners.json`, or in the file
+named by `TMGOAL_PROJECT_RUNNERS_FILE`. For a library, point the entry to
+its test script, for example `{"ExampleLib": ["./scripts/test"]}`.
+The command receives `TMGOAL_GOAL_ID`, `TMGOAL_PROJECT_DIR`,
+`TMGOAL_WORKTREE`, and `TMGOAL_GOAL_DIR`. Use an argument of `{goal_id}`
+if the tool takes the ID on its command line.
+
+Project tools can live in `$VIMWIKI_PATH/tools` and be exposed on your
+`PATH` through symlinks in `~/.local/bin`. Dalvine and Adelphi.Storage
+can use `dr new --goal` and `sr new --goal` as provisioning commands.
+After the tool creates the worktree, tmgoal verifies its registration
+and links the shared docs. For running, `dr up` calls the checkout's
+`scripts/development/dev.sh up`, which expects `deploy/local/.env` in
+that worktree. `sr` runs the Storage solution tests.
+
+The `tmgoal-preview` tool launches the dotfiles checkout's tmux config with
+a separate server and disposable state. Exit the preview to return to the
+goal's `run` window.
+
+Goal pages live under `goals/<id>-<description>/index.md` in
+`VIMWIKI_PATH` (default `~/docs`). A goal session starts in that
+folder. The picker links open goals from the dated Vimwiki diary under
+**Priorities by project**. Finished goals keep their existing diary links.
+
+When you open a goal with a recognized Git project, tmgoal links
+`docs/superpowers` in the goal folder and its registered worktree to
+`$VIMWIKI_PATH/superpowers/<project-folder-name>/`. Opening a new worktree
+sets up its link after provisioning. Goals for the same project share
+edits through these links.
+
+On first use, tmgoal merges existing files and folders into the shared
+directory. Identical files can share a path. If two files at the same
+path differ, a file blocks a directory, or an existing symlink points
+elsewhere, tmgoal reports the conflict before replacing either directory.
+Resolve the conflicting paths and reopen the goal. Migration handles
+regular files and folders. If a directory being migrated contains a symlink
+or special file, tmgoal reports its path for manual review. Git will show
+changes in the worktree if the project tracks any of the migrated docs.
+
+The Goals picker shows **Spent / Budget** and **Last worked**. Time follows the
+foreground goal session, including across its windows. Leaving that session or
+going 10 minutes without tmux input pauses the timer. Select a goal and type in
+its session to resume. To change the idle timeout, set `TMGOAL_IDLE_SECONDS` in
+the server environment before starting tmux. Time history is stored in
+`goals/.timing.json` in the wiki.
+
+Goal sessions have a second status row with timer state, time until due,
+elapsed time against budget, and the count of completed goals linked from
+today's diary. It refreshes with the top bar every three seconds.
+On the right, the active code window shows `Code` with the absolute checkout
+path. Other windows in the goal session show `Notes` with the absolute goal
+folder path. Long paths shorten from the left when space is tight.
+The top bar shows the number of unfinished goals across all sessions.
 
 ### tmopen
 

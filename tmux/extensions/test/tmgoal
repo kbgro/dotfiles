@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import date, timedelta
+
+SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "tmgoal"
+
+
+class GoalTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.wiki = Path(root.name)
+        self.env = {**os.environ, "VIMWIKI_PATH": root.name,
+                    "TMGOAL_PROJECT_TOOLS_FILE": str(self.wiki / "project-tools.json"),
+                    "TMGOAL_PROJECT_RUNNERS_FILE": str(self.wiki / "project-runners.json")}
+
+    def run_goal(self, *args):
+        return subprocess.run([sys.executable, str(SCRIPT), *args],
+                              env=self.env, capture_output=True, text=True)
+
+    def goal(self, *args):
+        result = self.run_goal(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_ado_goal_carries_once_and_keeps_earlier_links_after_completion(self):
+        today = date.today()
+        tomorrow = today + timedelta(days=1)
+        later = today + timedelta(days=2)
+        diary = self.wiki / "diary"
+        diary.mkdir()
+        original = diary / f"{today}.md"
+        original.write_text(f"# {today}\n\n### Priorities by project\n- Existing task\n\n### Work log\n- Existing log\n")
+        self.goal("add", "--id", "4107", "--area", "ExampleApp", "--due", "6h",
+                  "--budget", "1h", "--done-when", "Retry handling is verified",
+                  "Verify retry handling")
+        relative = "../goals/4107-verify-retry-handling/index.md"
+        page = self.wiki / "goals/4107-verify-retry-handling/index.md"
+        self.assertIn("Retry handling is verified", page.read_text())
+        self.assertIn(relative, original.read_text().split("### Work log")[0])
+        self.assertIn("- Existing log", original.read_text())
+        first = self.goal("list")
+        self.assertRegex(first, r"\b(?:6h|5h 59m)\b")
+        self.assertIn("1h", first)
+        self.goal("list", "--date", str(tomorrow))
+        self.goal("list", "--date", str(tomorrow))
+        carried = (diary / f"{tomorrow}.md").read_text()
+        self.assertEqual(carried.count(relative), 1)
+        self.goal("done", "4107")
+        self.assertNotIn("4107", self.goal("list", "--date", str(later)))
+        self.assertFalse((diary / f"{later}.md").exists())
+        self.assertIn(relative, original.read_text())
+
+    def test_standalone_goals_get_distinct_local_ids(self):
+        for title in ("Research queuing", "Research logging"):
+            self.goal("add", "--due", "6h", "--budget", "1h",
+                      "--done-when", "Summarize findings", title)
+        self.assertEqual(sorted(path.name for path in (self.wiki / "goals").glob("local-*")),
+                         ["local-001-research-queuing", "local-002-research-logging"])
+
+    def test_todo_count_includes_unfinished_goals_and_excludes_completed_goals(self):
+        self.assertIn("0 open goals", self.goal("todo-count"))
+        self.assertFalse((self.wiki / "diary").exists())
+        for goal_id in ("4107", "4200"):
+            self.goal("add", "--id", goal_id, "--due", "6h", "--budget", "1h",
+                      "--done-when", "Verified", f"Work item {goal_id}")
+        self.assertIn("2 open goals", self.goal("todo-count"))
+        self.goal("done", "4107")
+        self.assertIn("1 open goal", self.goal("todo-count"))
+
+    def test_status_combines_live_timer_budget_deadline_and_todays_goal_count(self):
+        for goal_id, title in (("4107", "Verify failover"), ("4200", "Review PR")):
+            self.goal("add", "--id", goal_id, "--due", "6h", "--budget", "1h",
+                      "--done-when", "Verified", title)
+        self.goal("done", "4200")
+        now = int(time.time())
+        timing = {
+            "goals": {"4107": {"intervals": [[now - 180, now - 120]], "last_worked": now}},
+            "active": {"goal": "4107", "client": "test", "start": now - 120, "activity": now},
+            "observed": now,
+            "idle_seconds": 600,
+        }
+        (self.wiki / "goals/.timing.json").write_text(json.dumps(timing))
+        row = self.goal("status", "4107")
+        self.assertIn("Working since ", row)
+        self.assertRegex(row, r"Due in (6h|5h 59m)")
+        self.assertIn("Spent 3m / 1h", row)
+        self.assertIn("1/2 done today", row)
+        styled = self.goal("status", "--styled", "4107")
+        self.assertTrue(re.sub(r"#\[[^\]]+\]", "", styled).startswith("● Working since "))
+        right = styled.split("#[align=right", 1)[1]
+        self.assertIn(f"[Notes {self.wiki}/goals/4107-verify-failover]", right)
+        self.assertNotIn("[Code ", right)
+        self.assertRegex(styled, r"Spent 3m 0\ds / 1h")
+        self.assertIn("────────", styled)
+        self.assertNotRegex(styled, r"(?:bg|fill)=")
+        timing["goals"]["4107"]["intervals"] = [[now - 1800, now - 120]]
+        (self.wiki / "goals/.timing.json").write_text(json.dumps(timing))
+        half_spent = self.goal("status", "--styled", "4107")
+        self.assertIn("━━━━────", re.sub(r"#\[[^\]]+\]", "", half_spent))
+
+    def test_open_reuses_session_and_keeps_goal_as_starting_directory(self):
+        tmux_socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        self.goal("add", "--id", "4107", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified", "Retry handling")
+        self.goal("open", "4107", "--socket", tmux_socket)
+        target = "=goals/4107-retry-handling"
+        subprocess.run([*tmux, "new-window", "-d", "-t", target + ":", "-n", "logs"],
+                       check=True, capture_output=True)
+        self.goal("open", "4107", "--socket", tmux_socket)
+        sessions = subprocess.check_output([*tmux, "list-sessions", "-F",
+                                            "#{session_name}:#{session_windows}:#{session_path}"],
+                                           text=True)
+        self.assertEqual(sessions.strip(), f"goals/4107-retry-handling:2:{self.wiki}/goals/4107-retry-handling")
+        status = subprocess.check_output([*tmux, "show-options", "-v", "-t", "goals/4107-retry-handling",
+                                          "status"], text=True)
+        self.assertEqual(status.strip(), "2")
+
+    def test_install_status_recognizes_restored_goals_and_leaves_other_sessions_alone(self):
+        tmux_socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        self.goal("add", "--id", "4107", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified", "Retry handling")
+        for name in ("goals/4107-retry-handling", "ordinary"):
+            subprocess.run([*tmux, "new-session", "-d", "-s", name], check=True)
+        self.goal("install-status", "--socket", tmux_socket)
+        sessions = subprocess.check_output([*tmux, "list-sessions", "-F",
+                                            "#{session_name}:#{@goal-id}:#{status}"], text=True)
+        self.assertEqual(sessions.splitlines(), ["goals/4107-retry-handling:4107:2", "ordinary::on"])
+
+    def test_open_notes_reuses_the_editor_window(self):
+        tmux_socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        self.env["TMGOAL_EDITOR"] = "nvim -u NONE -i NONE -n"
+        project = self.wiki / "checkouts" / "Example-Library"
+        project.mkdir(parents=True)
+        self.env["TMGOAL_PROJECTS_DIR"] = str(project.parent)
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        self.goal("add", "--id", "4107", "--area", "Example Library", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified", "Retry handling")
+        for _ in range(2):
+            self.goal("open-notes", "4107", "--socket", tmux_socket)
+        windows = subprocess.check_output([*tmux, "list-windows", "-F", "#{window_name}"], text=True)
+        self.assertEqual(windows.splitlines(), ["goal", "notes"])
+        docs = self.wiki / "goals/4107-retry-handling/docs/superpowers"
+        self.assertTrue(docs.is_symlink())
+        self.assertEqual(docs.resolve(), self.wiki / "superpowers/Example-Library")
+        self.assertFalse(project.with_name("Example-Library-wt").exists())
+
+    def test_open_code_reuses_the_registered_worktree_and_window(self):
+        projects = self.wiki / "Projects"
+        project = projects / "ExampleApp"
+        worktree = projects / "ExampleApp-wt" / "4107"
+        project.mkdir(parents=True)
+        self.env["TMGOAL_PROJECTS_DIR"] = str(projects)
+        self.env["TMGOAL_EDITOR"] = "nvim -u NONE -i NONE -n"
+        git = ["git", "-C", str(project), "-c", "user.name=Goal test",
+               "-c", "user.email=goal@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (("init", "-q"), ("commit", "-qm", "Initial", "--allow-empty"),
+                     ("commit", "-qm", "Update", "--allow-empty"),
+                     ("worktree", "add", "-qb", "feature/4107-failover", str(worktree))):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+
+        tmux_socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        for goal_id in ("4107", "4200"):
+            self.goal("add", "--id", goal_id, "--area", "ExampleApp", "--due", "6h",
+                      "--budget", "1h", "--done-when", "Verified", f"Work item {goal_id}")
+        goal_dir = self.wiki / "goals/4107-work-item-4107"
+        goal_docs = goal_dir / "docs/superpowers"
+        worktree_docs = worktree / "docs/superpowers"
+        shared = self.wiki / "superpowers/ExampleApp"
+        for directory in (goal_docs, worktree_docs, shared):
+            (directory / "plans").mkdir(parents=True)
+            (directory / "plans/common.md").write_text("same in all copies")
+        (goal_docs / "plans/goal.md").write_text("goal plan")
+        (worktree_docs / "plans/code.md").write_text("worktree plan")
+        (shared / "plans/previous.md").write_text("shared plan")
+        (goal_dir / "docs/other.md").write_text("other goal docs")
+
+        (worktree_docs / "plans/common.md").write_text("conflicting plan")
+        conflict = self.run_goal("open-code", "4107", "--socket", tmux_socket)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn(str(worktree_docs / "plans/common.md"), conflict.stderr)
+        self.assertIn(str(shared / "plans/common.md"), conflict.stderr)
+        for directory in (goal_docs, worktree_docs):
+            self.assertFalse(directory.is_symlink())
+        self.assertFalse((shared / "plans/goal.md").exists())
+        self.assertEqual((worktree_docs / "plans/common.md").read_text(), "conflicting plan")
+        self.assertEqual((shared / "plans/common.md").read_text(), "same in all copies")
+        (worktree_docs / "plans/common.md").write_text("same in all copies")
+
+        (goal_docs / "designs").mkdir()
+        (worktree_docs / "designs").write_text("file in the way")
+        conflict = self.run_goal("open-code", "4107", "--socket", tmux_socket)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn(str(goal_docs / "designs"), conflict.stderr)
+        self.assertIn(str(worktree_docs / "designs"), conflict.stderr)
+        self.assertTrue((goal_docs / "designs").is_dir())
+        self.assertEqual((worktree_docs / "designs").read_text(), "file in the way")
+        (worktree_docs / "designs").unlink()
+
+        for goal_id in ("4107", "4107"):
+            self.goal("open-code", goal_id, "--socket", tmux_socket)
+        missing_base = self.run_goal("open-code", "4200", "--socket", tmux_socket)
+        self.assertNotEqual(missing_base.returncode, 0)
+        self.assertIn("Pass --base", missing_base.stderr)
+        self.goal("open-code", "4200", "--base", "HEAD~1", "--socket", tmux_socket)
+        created = projects / "ExampleApp-wt" / "4200"
+        for link in (goal_docs, worktree_docs, created / "docs/superpowers",
+                     self.wiki / "goals/4200-work-item-4200/docs/superpowers"):
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), shared)
+        self.assertEqual((worktree_docs / "plans/goal.md").read_text(), "goal plan")
+        self.assertEqual((created / "docs/superpowers/plans/code.md").read_text(), "worktree plan")
+        self.assertEqual((goal_docs / "plans/previous.md").read_text(), "shared plan")
+        self.assertEqual((goal_dir / "docs/other.md").read_text(), "other goal docs")
+        self.assertTrue((shared / "designs").is_dir())
+        self.assertEqual(subprocess.check_output([*git, "-C", str(created), "branch", "--show-current"],
+                                                 text=True).strip(), "goals/4200")
+        starting_commit = subprocess.check_output([*git, "rev-parse", "HEAD~1"], text=True)
+        self.assertEqual(subprocess.check_output(["git", "-C", str(created), "rev-parse", "HEAD"],
+                                                 text=True), starting_commit)
+        for goal_id, expected in (("4107", worktree), ("4200", created)):
+            target = f"goals/{goal_id}-work-item-{goal_id}"
+            directory = subprocess.check_output(
+                [*tmux, "display-message", "-p", "-t", f"{target}:code", "#{@goal-code-path}"],
+                text=True,
+            ).strip()
+            self.assertEqual(directory, str(expected))
+            row = self.goal("status", "--styled", f"--code-dir={directory}", goal_id)
+            self.assertIn(f"[Code {expected}]", row)
+            self.assertNotIn("[Notes ", row)
+            compact = self.goal("status", "--styled", "--width=80", f"--code-dir={directory}", goal_id)
+            compact = re.sub(r"#\[[^\]]+\]", "", compact)
+            self.assertLessEqual(len(compact.rstrip("\n")), 80)
+            self.assertRegex(compact, r"\[Code [^\]]+\]$")
+        page = self.wiki / "goals/4107-work-item-4107/index.md"
+        self.assertIn('"project": "ExampleApp"', page.read_text())
+        self.assertNotIn(str(projects), page.read_text())
+
+        windows = subprocess.check_output(
+            [*tmux, "list-windows", "-a", "-F", "#{session_name}\t#{window_name}\t#{pane_current_path}"],
+            text=True,
+        ).splitlines()
+        code_windows = [line for line in windows if "\tcode\t" in line]
+        self.assertEqual(code_windows, [
+            f"goals/4107-work-item-4107\tcode\t{worktree}",
+            f"goals/4200-work-item-4200\tcode\t{created}",
+        ])
+        self.goal("open-shell", "4107", "--socket", tmux_socket)
+        shell = f"goals/4107-work-item-4107:shell"
+        path = subprocess.check_output(
+            [*tmux, "display-message", "-p", "-t", shell, "#{pane_start_path}"], text=True,
+        ).strip()
+        self.assertEqual(path, str(worktree))
+        result = self.run_goal("run", "4107", "--socket", tmux_socket)
+        self.assertIn("No Run tool configured", result.stderr)
+        runner = ["sh", "-c", 'printf "%s\\n%s\\n" "$PWD" "$1"; exit 7', "runner", "{goal_id}"]
+        Path(self.env["TMGOAL_PROJECT_RUNNERS_FILE"]).write_text(json.dumps({"ExampleApp": runner}))
+        run = f"goals/4107-work-item-4107:run"
+        for _ in range(2):
+            self.goal("run", "4107", "--socket", tmux_socket)
+            for _ in range(50):
+                state = subprocess.check_output(
+                    [*tmux, "display-message", "-p", "-t", run, "#{pane_dead_status}"], text=True,
+                ).strip()
+                if state:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(state, "7")
+            output = subprocess.check_output([*tmux, "capture-pane", "-p", "-S", "-", "-t", run], text=True)
+            self.assertIn(f"{worktree}\n4107\n", output)
+        names = subprocess.check_output([*tmux, "list-windows", "-t", run, "-F", "#{window_name}"], text=True)
+        self.assertEqual(names.splitlines().count("run"), 1)
+
+    def test_project_tool_retries_setup_before_opening_a_partially_created_worktree(self):
+        project = self.wiki / "Projects" / "Library"
+        project.mkdir(parents=True)
+        git = ["git", "-C", str(project), "-c", "user.name=Goal test",
+               "-c", "user.email=goal@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (("init", "-q"), ("commit", "-qm", "Initial", "--allow-empty")):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+        self.env["TMGOAL_PROJECTS_DIR"] = str(project.parent)
+        self.env["TMGOAL_EDITOR"] = "nvim -u NONE -i NONE -n"
+        tool = self.wiki / "provision.py"
+        tool.write_text(
+            "import os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "goal_id, base = sys.argv[1:]\n"
+            "worktree = Path(os.environ['TMGOAL_WORKTREE'])\n"
+            "assert worktree.name == goal_id == 'local-001'\n"
+            "goal = Path(os.environ['TMGOAL_GOAL_DIR'])\n"
+            "assert (goal / 'index.md').is_file()\n"
+            "if not worktree.exists():\n"
+            "    subprocess.run(['git', '-C', os.environ['TMGOAL_PROJECT_DIR'], 'worktree', 'add', "
+            "'--detach', str(worktree), base], check=True, capture_output=True)\n"
+            "    sys.exit('Example setup failed')\n"
+            "(worktree / 'tool-ready').touch()\n"
+        )
+        Path(self.env["TMGOAL_PROJECT_TOOLS_FILE"]).write_text(json.dumps({"Library": [sys.executable, str(tool)]}))
+        self.goal("add", "--area", "Library", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified", "Check API")
+        tmux_socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        result = self.run_goal("open-code", "local-001", "--base", "HEAD", "--socket", tmux_socket)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Example setup failed", result.stderr)
+        worktree = project.with_name("Library-wt") / "local-001"
+        self.assertTrue(worktree.is_dir())
+        sessions = subprocess.run([*tmux, "list-sessions"], capture_output=True)
+        self.assertNotEqual(sessions.returncode, 0)
+        self.goal("open-code", "local-001", "--socket", tmux_socket)
+        self.assertTrue((worktree / "tool-ready").exists())
+        self.assertEqual((worktree / "docs/superpowers").resolve(), self.wiki / "superpowers/Library")
+
+
+if __name__ == "__main__":
+    unittest.main()
