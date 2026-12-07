@@ -291,7 +291,8 @@ def goal_project(wiki, goal):
     return goal.metadata.get("project") or project_for_area(goal.metadata["area"], wiki.root)
 
 
-def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=None, interactive=False):
+def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=None,
+                   interactive=False, attach=False):
     project = project or goal_project(wiki, goal)
     goal_dir = goal.page.parent
     pending = goal_dir / ".worktree-setup"
@@ -361,7 +362,10 @@ def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=N
             checkout = provision_worktree(project, goal.id, goal_dir, commit, command)
             pending.unlink(missing_ok=True)
         with wiki.locked():
-            open_goal(wiki, goal, client=client, socket=socket, project=project, checkout=checkout)
+            target = open_goal(wiki, goal, client=client, socket=socket, project=project,
+                               checkout=checkout)
+    if attach:
+        attach_goal(target)
     return True
 
 
@@ -437,6 +441,11 @@ def open_goal(wiki, goal, client=None, socket=None, edit=False, project=None, ch
     if client:
         subprocess.run([*tmux, "switch-client", "-c", client, "-t", target],
                        check=True, capture_output=True, text=True)
+    return target
+
+
+def attach_goal(target):
+    subprocess.run(["tmux", "attach-session", "-t", target], check=True)
 
 
 def share_goal_docs(wiki, goal, project, checkout):
@@ -676,7 +685,8 @@ def add_interactive(wiki, day):
         wiki.link_goals(day, [goal])
 
 
-def picker(wiki, client):
+def picker(wiki, client, attach=False):
+    attach = attach and not client
     while True:
         day = date.today()
         try:
@@ -691,7 +701,7 @@ def picker(wiki, client):
                 return
             if key == "alt-e":
                 selected = next(goal for goal in goals if goal.id == goal_id)
-                if open_goal_code(wiki, selected, client=client, interactive=True):
+                if open_goal_code(wiki, selected, client=client, interactive=True, attach=attach):
                     return
                 continue
             with wiki.locked():
@@ -700,7 +710,9 @@ def picker(wiki, client):
                     goal.metadata.setdefault("completed_on", str(day))
                     goal.save()
                     continue
-                open_goal(wiki, goal, client=client, edit=key == "ctrl-e")
+                target = open_goal(wiki, goal, client=client, edit=key == "ctrl-e")
+            if attach:
+                attach_goal(target)
             return
         except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
             print(error.stderr.strip() if getattr(error, "stderr", None) else error, file=sys.stderr)
@@ -712,6 +724,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     popup = commands.add_parser("picker")
     popup.add_argument("--client", default=os.environ.get("POPUP_CLIENT"))
+    popup.add_argument("--attach", action="store_true",
+                       help="attach the terminal to the selected goal from outside tmux")
     tracker = commands.add_parser("track")
     tracker.add_argument("--socket")
     status = commands.add_parser("status")
@@ -744,7 +758,7 @@ def main():
     args = parser.parse_args()
     wiki = Wiki(Path(os.environ.get("VIMWIKI_PATH", "~/docs")).expanduser().resolve())
     if args.command == "picker":
-        picker(wiki, args.client)
+        picker(wiki, args.client, attach=args.attach)
         return
     if args.command == "track":
         track(wiki, args.socket)

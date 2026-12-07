@@ -11,7 +11,9 @@
 
 ### Vimwiki goals
 
-`prefix+O` opens the Goals picker. Press `Ctrl+n` to add a goal with a deadline
+`tmg` opens the Goals picker from a regular Bash terminal and attaches to the
+selected goal. Inside tmux, `prefix+O` opens the picker in a popup. Press
+`Ctrl+n` to add a goal with a deadline
 such as `6h`, a budget such as `1h`, and an optional Azure DevOps item ID.
 `Enter` opens or resumes the goal's tmux session. `Ctrl+e` opens the goal page,
 `Alt+e` opens its code, and `Ctrl+d` marks the goal done. The editor defaults

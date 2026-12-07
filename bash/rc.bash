@@ -35,4 +35,5 @@ if [[ -n ${TMUX:-} ]]; then
     alias gs='git status'
 else
     alias tmh='tmux new-session -As "$(basename "$(dirname "$PWD")")/$(basename "$PWD")"'
+    alias tmg='"$DOTFILES/tmux/extensions/bin/tmgoal" picker --attach'
 fi
