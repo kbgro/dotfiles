@@ -61,6 +61,13 @@ vim.pack.add({
 
 require("configs.lsp")
 
+-- Debugging
+vim.pack.add({
+  "https://github.com/mfussenegger/nvim-dap",
+})
+
+require("configs.dap")
+
 -- Completion
 --
 

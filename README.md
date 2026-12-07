@@ -49,7 +49,23 @@ The configuration is organized into:
 * filetypes.lua — filetype configuration
 * configs/ — plugin-specific configuration
 * plugins/ — plugin declarations
-* lazy-lock.json — plugin lockfile
+* nvim-pack-lock.json — plugin lockfile
+
+#### Debugging .NET
+
+Install the adapter with `:MasonInstall netcoredbg` if it is missing. Open a
+C# file from the app's checkout and press `<Space>db` to set a breakpoint.
+Press `F5` and choose one of these configurations.
+
+- **Launch a built DLL** opens the app under the debugger. Build it in Debug
+  first and select its DLL under `bin/Debug`.
+- **Attach to a running process** connects to an existing app. For a Dalvine
+  or MailRush goal, you can start the app with `Alt+R` and select its .NET
+  process from the Neovim code window.
+
+`F5` continues, `F10` steps over, `F11` steps in, and `F12` steps out.
+`<Space>de` inspects the value under the cursor and `<Space>dr` opens the
+debug REPL. `<Space>dt` ends the debug session and leaves an attached app running.
 
 ### OpenCode
 
