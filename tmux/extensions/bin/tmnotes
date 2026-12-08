@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
-# Huddle work notes from tmux.
-#   huddle search   live ripgrep + fzf over all notes; Enter opens the line in nvim in a new window
-#   huddle today    today's note rendered with glow (falls back to the latest note)
+# Search and read work notes from tmux.
+#   tmnotes search   live ripgrep + fzf over all notes; Enter opens the line in nvim in a new window
+#   tmnotes today    today's note rendered with glow (falls back to the latest note)
 set -euo pipefail
-# The notes folder: HUDDLE_DIR, else the one line in the tmux config folder's huddle-dir.
-conf="${XDG_CONFIG_HOME:-$HOME/.config}/tmux/huddle-dir"
-dir=${HUDDLE_DIR:-}
-[[ -z $dir && -f $conf ]] && dir=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$conf" | head -1)
+
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/tmux"
+conf="$config_dir/notes-dir"
+read_notes_dir() {
+    if [[ -f $1 ]]; then
+        awk '!/^[[:space:]]*(#|$)/ { print; exit }' "$1"
+    fi
+}
+
+dir=${TMUX_NOTES_DIR:-}
+[[ -z $dir ]] && dir=$(read_notes_dir "$conf")
+# Accept existing local settings when no new setting is provided.
+dir=${dir:-${HUDDLE_DIR:-}}
+[[ -z $dir ]] && dir=$(read_notes_dir "$config_dir/huddle-dir")
 dir=${dir/#\~/$HOME}
-[[ -n $dir && -d $dir ]] || { echo "huddle: set the notes folder in $conf (or HUDDLE_DIR)" >&2; exit 1; }
+[[ -n $dir && -d $dir ]] || { echo "tmnotes: set the notes folder in $conf (or TMUX_NOTES_DIR)" >&2; exit 1; }
 
 # Notes/DD.MM.YY/today.md, newest by date (folder names don't sort as dates)
 latest_note() {
@@ -22,7 +32,7 @@ search)
     cd "$dir"
     rg_cmd='rg --line-number --no-heading --color=always --smart-case --glob "*.md" -e'
     sel=$(fzf --ansi --disabled --reverse --border \
-            --prompt='Huddle > ' \
+            --prompt='Notes > ' \
             --bind "start:reload:$rg_cmd {q} . || true" \
             --bind "change:reload:$rg_cmd {q} . || true" \
             --delimiter=: \
@@ -31,7 +41,7 @@ search)
         < /dev/null) || exit 0
     file=${sel%%:*}; rest=${sel#*:}; line=${rest%%:*}
     # in a popup, a bare new-window can land in another client's session
-    tmux new-window -t "=$("$(dirname -- "$(readlink -f -- "$0")")/popup-session"):" -n huddle -c "$dir" "nvim +$line $(printf '%q' "$file")"
+    tmux new-window -t "=$("$(dirname -- "$(readlink -f -- "$0")")/popup-session"):" -n notes -c "$dir" "nvim +$line $(printf '%q' "$file")"
     ;;
 today)
     note="$dir/Notes/$(date +%d.%m.%y)/today.md"
@@ -40,5 +50,5 @@ today)
     glow -p -w "$(( $(tput cols) - 4 ))" "$note"
     ;;
 *)
-    echo "usage: huddle search|today" >&2; exit 2 ;;
+    echo "usage: tmnotes search|today" >&2; exit 2 ;;
 esac

@@ -1,3 +1,9 @@
 opencode/service.json
+/opencode/AGENTS.md
+/tmux/open-roots
+/tmux/session-roots
+/tmux/notes-dir
+/tmux/huddle-dir
 tmp/
 nvim.log
+/nvim/report-template.md

@@ -17,6 +17,7 @@ vim.g.vimwiki_list = {
 -- Fill new dated diary notes with a daily work and EOD report template.
 local wiki_path = vim.fs.normalize(vim.fn.expand(vim.g.vimwiki_list[1].path))
 local diary_path = vim.fs.joinpath(wiki_path, 'diary')
+local config_path = vim.fn.stdpath('config')
 
 vim.api.nvim_create_augroup('vimwiki_diary_template', { clear = true })
 vim.api.nvim_create_autocmd('BufNewFile', {
@@ -39,50 +40,28 @@ vim.api.nvim_create_autocmd('BufNewFile', {
       report_heading = report_heading .. ' — ' .. report_name
     end
 
-    vim.api.nvim_buf_set_lines(0, 0, -1, false, {
-      '# ' .. date,
-      '',
-      '## Work notes',
-      '',
-      '### Priorities by project',
-      '- [[Project name]]',
-      '  - [ ] Priority / task',
-      '  - [ ] Priority / task',
-      '',
-      '### Work log',
-      '- HH:MM —',
-      '- HH:MM —',
-      '',
-      '### Notes and learnings',
-      '-',
-      '',
-      '### Decisions',
-      '-',
-      '',
-      '### Blockers or problems',
-      '-',
-      '',
-      report_heading .. ' — ' .. os.date('%m/%d/%Y — %A', report_date),
-      '',
-      'Completed Today',
-      '',
-      '[Project name] · [time spent]',
-      '',
-      '- [What you completed and the result]',
-      '',
-      '[Project name] · [time spent]',
-      '',
-      '- [What you completed and the result]',
-      '',
-      'Huddle · [time spent]',
-      '',
-      'In Progress / Carrying Forward',
-      '',
-      '- [Project name] — [Where things stand and the next step]',
-      '',
-      'Blockers & Risks',
-      '',
-      '- [Project name] — [What’s blocked and what you need]',
-    })
+    local template_path = vim.env.NVIM_REPORT_TEMPLATE
+    if not template_path or template_path == '' then
+      template_path = vim.fs.joinpath(config_path, 'report-template.md')
+      if vim.fn.filereadable(template_path) == 0 then
+        template_path = vim.fs.joinpath(config_path, 'report-template.example.md')
+      end
+    end
+    template_path = vim.fs.normalize(template_path)
+    local ok, lines = pcall(vim.fn.readfile, template_path)
+    if not ok then
+      vim.notify('Could not read diary template: ' .. template_path, vim.log.levels.WARN)
+      return
+    end
+
+    local fields = {
+      date = date,
+      report_heading = report_heading,
+      report_date = os.date('%m/%d/%Y — %A', report_date),
+    }
+    for index, line in ipairs(lines) do
+      lines[index] = line:gsub('{{([%a_]+)}}', fields)
+    end
+    vim.api.nvim_buf_set_lines(event.buf, 0, -1, false, lines)
   end,
 })

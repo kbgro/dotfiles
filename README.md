@@ -51,6 +51,14 @@ The configuration is organized into:
 * plugins/ — plugin declarations
 * nvim-pack-lock.json — plugin lockfile
 
+#### Vimwiki diary template
+
+New dated diary notes use [the example template](nvim/report-template.example.md).
+Copy it to `nvim/report-template.md` to keep a custom template in this checkout.
+Git ignores that file. Set `NVIM_REPORT_TEMPLATE` to use a Markdown file at
+another path. The template can use `{{date}}`, `{{report_heading}}`, and
+`{{report_date}}`. Set `VIMWIKI_REPORT_NAME` to add a name to the report heading.
+
 #### Debugging .NET
 
 Install the adapter with `:MasonInstall netcoredbg` if it is missing. Open a
@@ -59,9 +67,9 @@ Press `F5` and choose one of these configurations.
 
 - **Launch a built DLL** opens the app under the debugger. Build it in Debug
   first and select its DLL under `bin/Debug`.
-- **Attach to a running process** connects to an existing app. For a Dalvine
-  or MailRush goal, you can start the app with `Alt+R` and select its .NET
-  process from the Neovim code window.
+- **Attach to a running process** connects to an existing app. In a goal
+  session, start the app with `Alt+R` if the project has a runner. Then
+  select its .NET process from the Neovim code window.
 
 `F5` continues, `F10` steps over, `F11` steps in, and `F12` steps out.
 `<Space>de` inspects the value under the cursor and `<Space>dr` opens the
@@ -74,6 +82,9 @@ Configuration for OpenCode.
 * opencode.json — OpenCode configuration
 * tui.json — TUI configuration
 * themes/ — custom themes
+
+Put personal instructions in an `AGENTS.md` in your local OpenCode configuration
+directory. Git ignores it when that directory is symlinked to this checkout.
 
 ### Tmux
 
@@ -108,6 +119,9 @@ ln -s "$HOME/dotfiles/opencode" "$HOME/.config/opencode"
 For tmux (the reload binding expects this path):
 
 `ln -s "$HOME/dotfiles/tmux" "$HOME/.config/tmux"`
+
+See [tmux local configuration](tmux/README.md#local-configuration) to set your
+project roots, notes directory, and goal runners.
 
 For Bash:
 

@@ -5,17 +5,18 @@ set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 W=$(mktemp -d)
-export TMUX_TMPDIR=$W XDG_CONFIG_HOME=$W/config XDG_STATE_HOME=$W/state HUDDLE_DIR=$W/huddle
-unset TMUX
+export TMUX_TMPDIR=$W XDG_CONFIG_HOME=$W/config XDG_STATE_HOME=$W/state
+unset TMUX TMUX_NOTES_DIR HUDDLE_DIR
 trap 'tmux kill-server 2>/dev/null || true; rm -rf -- "$W"' EXIT
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
-mkdir -p "$W/Projects/Dalvine" "$W/work/dev/MailRush" "$XDG_CONFIG_HOME/tmux"
+mkdir -p "$W/Projects/ExampleApp" "$W/work/dev/ExampleLib" "$XDG_CONFIG_HOME/tmux"
 printf '%s\n' "$W/Projects" > "$XDG_CONFIG_HOME/tmux/open-roots"
 printf '%s\n' "$W/work" "$W/Projects" > "$XDG_CONFIG_HOME/tmux/session-roots"
-mkdir -p "$W/items/2449-queue" "$W/huddle/Notes/01.01.26" "$W/bin"
+printf '%s\n' "$W/notes" > "$XDG_CONFIG_HOME/tmux/notes-dir"
+mkdir -p "$W/items/2449-queue" "$W/notes/Notes/01.01.26" "$W/bin"
 echo '# handover' > "$W/items/2449-queue/handover.md"
-echo 'needle line' > "$W/huddle/Notes/01.01.26/today.md"
+echo 'needle line' > "$W/notes/Notes/01.01.26/today.md"
 for f in claude nvim; do printf '#!/bin/sh\nsleep 600\n' > "$W/bin/$f"; chmod +x "$W/bin/$f"; done # never the real ones
 
 # the real bindings for F, S, s and w, pointed at this checkout and the temp folders
@@ -41,18 +42,18 @@ press() { # client key query
     tmux send-keys -K -c "$1" Enter; sleep 1.2
 }
 
-press "$CB" S 'Dalvine'
-[[ $(on "$CB") == Projects/Dalvine && $(on "$CA") == A ]] || fail "prefix+S: B=$(on "$CB") A=$(on "$CA")"
+press "$CB" S 'ExampleApp'
+[[ $(on "$CB") == Projects/ExampleApp && $(on "$CA") == A ]] || fail "prefix+S: B=$(on "$CB") A=$(on "$CA")"
 
 press "$CA" w "'B:"
-[[ $(on "$CA") == B && $(on "$CB") == Projects/Dalvine ]] || fail "prefix+w: A=$(on "$CA") B=$(on "$CB")"
+[[ $(on "$CA") == B && $(on "$CB") == Projects/ExampleApp ]] || fail "prefix+w: A=$(on "$CA") B=$(on "$CB")"
 
 press "$CB" s "'A"
 [[ $(on "$CB") == A && $(on "$CA") == B ]] || fail "prefix+s: B=$(on "$CB") A=$(on "$CA")"
 
-press "$CA" F 'Dalvine'
-tmux list-windows -t '=B' -F '#W' | grep -qx 'Projects/Dalvine' || fail 'prefix+F: window not in the pressing client'\''s session'
-! tmux list-windows -t '=A' -F '#W' | grep -qx 'Projects/Dalvine' || fail 'prefix+F: window opened in the other client'\''s session'
+press "$CA" F 'ExampleApp'
+tmux list-windows -t '=B' -F '#W' | grep -qx 'Projects/ExampleApp' || fail 'prefix+F: window not in the pressing client'\''s session'
+! tmux list-windows -t '=A' -F '#W' | grep -qx 'Projects/ExampleApp' || fail 'prefix+F: window opened in the other client'\''s session'
 
 # A is on session B, B is on session A now
 press "$CB" i '2449'
@@ -60,7 +61,7 @@ tmux list-windows -t '=A' -F '#W' | grep -qx 2449 || fail 'prefix+i: window not 
 ! tmux list-windows -t '=B' -F '#W' | grep -qx 2449 || fail 'prefix+i: window opened in the other client'\''s session'
 
 press "$CA" H 'needle'
-tmux list-windows -t '=B' -F '#W' | grep -qx huddle || fail 'prefix+H: window not in the pressing client'\''s session'
-! tmux list-windows -t '=A' -F '#W' | grep -qx huddle || fail 'prefix+H: window opened in the other client'\''s session'
+tmux list-windows -t '=B' -F '#W' | grep -qx notes || fail 'prefix+H: window not in the pressing client'\''s session'
+! tmux list-windows -t '=A' -F '#W' | grep -qx notes || fail 'prefix+H: window opened in the other client'\''s session'
 
 printf 'popup client tests passed\n'

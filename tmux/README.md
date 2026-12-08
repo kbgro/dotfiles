@@ -1,5 +1,21 @@
 # Tmux Configuration
 
+## Local configuration
+
+Copy any of these templates into `${XDG_CONFIG_HOME:-$HOME/.config}/tmux`
+without the `.example` suffix, then edit the paths for your machine.
+Git ignores the local copies if your tmux configuration points to this checkout.
+
+| Template | Used for |
+| --- | --- |
+| [open-roots.example](open-roots.example) | Directory and Git worktree pickers (`prefix+F`, `prefix+G`) |
+| [session-roots.example](session-roots.example) | Session picker (`prefix+S`) |
+| [notes-dir.example](notes-dir.example) | Notes search and today's note (`prefix+H`, `prefix+T`) |
+
+Set `TMUX_NOTES_DIR` to override the notes directory. For goals, set `VIMWIKI_PATH`
+and `TMGOAL_PROJECTS_DIR` to use your own wiki and checkout directories.
+Put project-specific commands in the local tmgoal JSON files described below.
+
 ## Extensions
 
 - tmgoal: Vimwiki goal picker and resumable goal sessions (`prefix+O`).
@@ -60,12 +76,8 @@ The command receives `TMGOAL_GOAL_ID`, `TMGOAL_PROJECT_DIR`,
 if the tool takes the ID on its command line.
 
 Project tools can live in `$VIMWIKI_PATH/tools` and be exposed on your
-`PATH` through symlinks in `~/.local/bin`. Dalvine and Adelphi.Storage
-can use `dr new --goal` and `sr new --goal` as provisioning commands.
-After the tool creates the worktree, tmgoal verifies its registration
-and links the shared docs. For running, `dr up` calls the checkout's
-`scripts/development/dev.sh up`, which expects `deploy/local/.env` in
-that worktree. `sr` runs the Storage solution tests.
+`PATH` through symlinks in `~/.local/bin`. Keep any environment variables or
+local settings those tools expect on your machine.
 
 The `tmgoal-preview` tool launches the dotfiles checkout's tmux config with
 a separate server and disposable state. Exit the preview to return to the
@@ -181,13 +193,13 @@ again. To restore an older snapshot: `tmrestore ~/.local/state/tmux/snapshot.tsv
 
 Test: `tmux/extensions/test/tmsave` (uses its own tmux server).
 
-### Huddle notes
+### Work notes
 
-`huddle` works on the folder in `${XDG_CONFIG_HOME:-$HOME/.config}/tmux/huddle-dir`
-(override with `HUDDLE_DIR`).
+`tmnotes` works on the folder in `${XDG_CONFIG_HOME:-$HOME/.config}/tmux/notes-dir`
+(override with `TMUX_NOTES_DIR`).
 
 * `prefix+H` searches every note as you type (ripgrep, smart case) with a
-  preview; Enter opens the line in nvim in a new `huddle` window.
+  preview; Enter opens the line in nvim in a new `notes` window.
 * `prefix+T` shows today's note (`Notes/DD.MM.YY/today.md`) rendered with glow,
   or the latest note if today's doesn't exist yet. `q` closes it.
 
