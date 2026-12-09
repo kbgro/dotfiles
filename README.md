@@ -63,13 +63,26 @@ another path. The template can use `{{date}}`, `{{report_heading}}`, and
 
 Install the adapter with `:MasonInstall netcoredbg` if it is missing. Open a
 C# file from the app's checkout and press `<Space>db` to set a breakpoint.
-Press `F5` and choose one of these configurations.
+Press `F6` to build the solution in Debug in the background. Press it again
+while the build is running to cancel. The statusline shows the build target
+and elapsed time, and a corner float shows the last four lines of live output.
+A successful build briefly shows a green `100%` card. Build errors open in quickfix, where
+`Enter` jumps to the source. Press `F5` from a C# file or anywhere in the
+.NET project to choose a debug configuration.
 
-- **Launch a built DLL** opens the app under the debugger. Build it in Debug
-  first and select its DLL under `bin/Debug`.
-- **Attach to a running process** connects to an existing app. In a goal
-  session, start the app with `Alt+R` if the project has a runner. Then
-  select its .NET process from the Neovim code window.
+- **Build and launch a DLL** builds the solution in Debug and prompts you to
+  select the app's DLL under `bin/Debug` after the build succeeds.
+- **Attach to a running process** connects to an existing app. When a tmgoal
+  runner defines `debug_processes`, the picker displays the names and PIDs
+  supplied by that command for the current checkout. Start the app with
+  `Alt+R` before attaching from the Neovim code window in a goal session.
+
+Breakpoints show as red dots. A yellow arrow and line highlight show where
+execution stopped. The first stop opens Locals, Call Stack, Breakpoints,
+Watches, and the debug console. Press `<Space>du` to toggle those panels.
+Move between panes with `Ctrl+h/j/k/l`. In Locals, press `Enter` to expand a
+value. In Call Stack or Breakpoints, press `o` to jump to the selected location.
+In Watches, press `i` to enter an expression and `Enter` to add it.
 
 `F5` continues, `F10` steps over, `F11` steps in, and `F12` steps out.
 `<Space>de` inspects the value under the cursor and `<Space>dr` opens the

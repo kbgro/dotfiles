@@ -64,9 +64,12 @@ require("configs.lsp")
 -- Debugging
 vim.pack.add({
   "https://github.com/mfussenegger/nvim-dap",
+  "https://github.com/nvim-neotest/nvim-nio",
+  "https://github.com/rcarriga/nvim-dap-ui",
 })
 
 require("configs.dap")
+require("configs.dap_ui")
 
 -- Completion
 --

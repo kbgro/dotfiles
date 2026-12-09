@@ -24,6 +24,7 @@ require("tokyonight").setup ({
 
     -- Cursor line
     hl.CursorLine = { bg = '#010b17' }
+    hl.DapCurrentLine = { bg = '#30291e' }
 
     -- Status line
     hl.StatusLine = { bg = 'none' }

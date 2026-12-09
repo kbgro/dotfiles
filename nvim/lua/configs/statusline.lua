@@ -58,7 +58,11 @@ require("lualine").setup({
     lualine_a = { 'mode' },
     lualine_b = { 'branch', 'diff', 'diagnostics' },
     lualine_c = { 'filename' },
-    lualine_x = { 'encoding', 'fileformat', 'filetype', { lsp_servers, color = { fg = colors.green, gui = 'bold' } } },
+    lualine_x = {
+      { require("configs.dotnet_build").status, color = { fg = colors.yellow, gui = 'bold' } },
+      'encoding', 'fileformat', 'filetype',
+      { lsp_servers, color = { fg = colors.green, gui = 'bold' } },
+    },
     lualine_y = { 'progress' },
     lualine_z = { 'location' },
   },
