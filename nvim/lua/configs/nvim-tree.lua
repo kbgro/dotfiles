@@ -1,12 +1,15 @@
 -- File Explorer
 --
 
-vim.keymap.set("n", "<leader>e", ":NvimTreeToggle<CR>")
+vim.keymap.set("n", "<leader>e", "<Cmd>NvimTreeFindFileToggle<CR>", { desc = "Toggle file tree at current file" })
 
 require("nvim-tree").setup({
   view = {
     width = 50,
     side = "right",
+  },
+  update_focused_file = {
+    enable = true,
   },
   renderer = {
     group_empty = true,
