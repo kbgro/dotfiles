@@ -16,14 +16,16 @@ import time
 
 sys.dont_write_bytecode = True
 from tmgoal_docs import share_project_docs
-from tmgoal_project import (base_commit, default_base, existing_worktree, project_debug_processes, project_for_area,
-                            project_runner, project_tool, projects_directory, provision_worktree,
+from tmgoal_project import (base_commit, default_base, existing_worktree, goal_branch, project_debug_processes,
+                            project_for_area, project_runner, project_tool, projects_directory, provision_worktree,
                             registered_worktrees, resolve_project, worktree_environment)
 from tmgoal_timing import Client, Timing, foreground_client, write_text
 
 
 METADATA_PREFIX = "<!-- tmgoal "
 TITLE_SLUG_PATTERN = re.compile(r"[^a-z0-9]+")
+BRANCH_PREFIXES = {"feature": "feature", "bugfix": "fix", "chore": "chore", "release": "release"}
+DEFAULT_BRANCH_TYPE = "feature"
 DIARY_HEADING = "### Priorities by project"
 CHECKBOX = re.compile(r"^\s*[-*+] \[([ xX])\] ", re.MULTILINE)
 GOAL_LINK = re.compile(r"\]\(\.\./(goals/(?:local-)?[0-9]+-[a-z0-9-]+/index\.md)\)")
@@ -64,6 +66,10 @@ def display_last_worked(seconds):
     return f"{display_elapsed(seconds)} ago"
 
 
+def title_slug(title):
+    return TITLE_SLUG_PATTERN.sub("-", title.lower()).strip("-")[:72].rstrip("-") or "goal"
+
+
 @dataclass
 class Goal:
     page: Path
@@ -81,6 +87,8 @@ class Goal:
             int(metadata["budget_minutes"])
             if not isinstance(metadata["id"], str) or not isinstance(metadata["area"], str):
                 raise ValueError("Invalid goal ID or area")
+            if metadata.get("branch_type", DEFAULT_BRANCH_TYPE) not in BRANCH_PREFIXES:
+                raise ValueError("Invalid goal branch type")
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"Invalid goal metadata in {page}") from error
         return cls(page, metadata, body)
@@ -93,6 +101,14 @@ class Goal:
     def title(self):
         heading = re.search(r"^# (.+)$", self.body, re.MULTILINE)
         return heading[1].strip() if heading else self.page.parent.name
+
+    @property
+    def preferred_branch(self):
+        prefix = BRANCH_PREFIXES[self.metadata.get("branch_type", DEFAULT_BRANCH_TYPE)]
+        folder = self.page.parent.name
+        slug = folder.removeprefix(f"{self.id}-")
+        description = title_slug(slug if slug != folder else self.title)
+        return f"{prefix}/{self.id}-{description}"
 
     @property
     def completed_on(self):
@@ -192,7 +208,7 @@ class Wiki:
             timing.recover(idle)
         return timing, idle
 
-    def add(self, title, area, due, budget, done_when, ado_id):
+    def add(self, title, area, due, budget, done_when, ado_id, branch_type):
         title, area, done_when = (value.strip() for value in (title, area, done_when))
         if any(not value or not value.isprintable() for value in (title, area, done_when)):
             raise ValueError("Title, area, and completion criteria must each be one non-empty line.")
@@ -205,12 +221,11 @@ class Wiki:
         goal_id = ado_id or f"local-{max(local_ids, default=0) + 1:03d}"
         if goal_id in goals:
             raise ValueError(f"Goal {goal_id} already exists.")
-        slug = TITLE_SLUG_PATTERN.sub("-", title.lower()).strip("-")[:72].rstrip("-")
-        folder = self.goals / f"{goal_id}-{slug or 'goal'}"
+        folder = self.goals / f"{goal_id}-{title_slug(title)}"
         folder.mkdir()
         goal = Goal(folder / "index.md",
                     {"id": goal_id, "area": area, "deadline": deadline.isoformat(timespec="seconds"),
-                     "budget_minutes": budget_minutes},
+                     "budget_minutes": budget_minutes, "branch_type": branch_type},
                     f"\n# {title}\n\n## Done when\n\n{done_when}\n\n## Checklist\n\n## Notes\n")
         goal.save()
         return goal
@@ -297,8 +312,8 @@ def goal_project(wiki, goal):
     return goal.metadata.get("project") or project_for_area(goal.metadata["area"], wiki.root)
 
 
-def choose_worktree_base(project, goal_id):
-    suggested = default_base(project, goal_id)
+def choose_worktree_base(project, branch):
+    suggested = default_base(project, branch)
     branch_heading = "BRANCH / REF"
     branch_width = len(branch_heading)
     commit_width = 12
@@ -371,7 +386,7 @@ def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=N
     if checkout is None and base is None and not pending.exists():
         if not interactive:
             raise ValueError("This goal has no worktree. Pass --base with a branch or commit to create one.")
-        base = choose_worktree_base(project, goal.id)
+        base = choose_worktree_base(project, goal_branch(project, goal.id, goal.preferred_branch))
         if base is None:
             return False
 
@@ -407,7 +422,8 @@ def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=N
                 write_text(pending, f"{commit}\n")
             if interactive:
                 print("Finishing worktree setup…" if retrying else "Creating goal worktree…", flush=True)
-            checkout = provision_worktree(project, goal.id, goal_dir, commit, command)
+            branch = goal_branch(project, goal.id, goal.preferred_branch)
+            checkout = provision_worktree(project, goal.id, goal_dir, commit, command, branch)
             pending.unlink(missing_ok=True)
         with wiki.locked():
             target = open_goal(wiki, goal, client=client, socket=socket, project=project,
@@ -754,11 +770,22 @@ def add_interactive(wiki, day):
         return
     area = input("Project or area [General]: ").strip() or "General"
     ado_id = input("ADO item ID (blank for local): ").strip()
+    result = subprocess.run(
+        ["fzf", "--layout=reverse", "--border", "--no-multi", "--no-sort", "--prompt=Branch type > "],
+        input="\n".join(BRANCH_PREFIXES) + "\n", capture_output=True, text=True,
+    )
+    if result.returncode in (1, 130):
+        return
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "fzf could not open the branch type picker.")
+    branch_type = result.stdout.strip()
+    if branch_type not in BRANCH_PREFIXES:
+        raise ValueError("Choose feature, bugfix, chore, or release for the branch type.")
     done_when = input("Done when: ")
     due = input("Due in [6h]: ").strip() or "6h"
     budget = input("Time budget [1h]: ").strip() or "1h"
     with wiki.locked():
-        goal = wiki.add(title, area, due, budget, done_when, ado_id)
+        goal = wiki.add(title, area, due, budget, done_when, ado_id, branch_type)
         wiki.link_goals(day, [goal])
 
 
@@ -849,6 +876,7 @@ def main():
     add.add_argument("title")
     add.add_argument("--id")
     add.add_argument("--area", default="General")
+    add.add_argument("--branch-type", choices=BRANCH_PREFIXES, default=DEFAULT_BRANCH_TYPE)
     for field in ("due", "budget", "done-when"):
         add.add_argument(f"--{field}", required=True)
     listing = commands.add_parser("list")
@@ -898,7 +926,7 @@ def main():
         return
     with wiki.locked():
         if args.command == "add":
-            goal = wiki.add(args.title, args.area, args.due, args.budget, args.done_when, args.id)
+            goal = wiki.add(args.title, args.area, args.due, args.budget, args.done_when, args.id, args.branch_type)
             wiki.link_goals(date.today(), [goal])
             print(goal.page)
         elif args.command == "list":

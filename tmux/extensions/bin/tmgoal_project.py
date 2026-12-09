@@ -68,14 +68,23 @@ def existing_worktree(project, goal_id):
     return worktree.resolve()
 
 
-def default_base(project, goal_id):
-    goal_branch = f"goals/{goal_id}"
-    branch = subprocess.run(
-        ["git", "-C", str(project), "show-ref", "--verify", "--quiet", f"refs/heads/{goal_branch}"],
+def branch_exists(project, branch):
+    return subprocess.run(
+        ["git", "-C", str(project), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
         check=False, capture_output=True,
-    )
-    if branch.returncode == 0:
-        return goal_branch
+    ).returncode == 0
+
+
+def goal_branch(project, goal_id, preferred):
+    legacy = f"goals/{goal_id}"
+    if branch_exists(project, legacy) and not branch_exists(project, preferred):
+        return legacy
+    return preferred
+
+
+def default_base(project, branch):
+    if branch_exists(project, branch):
+        return branch
     remote_head = subprocess.run(
         ["git", "-C", str(project), "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
         capture_output=True, text=True,
@@ -164,15 +173,14 @@ def worktree_environment(project, worktree, goal_dir):
             "TMGOAL_GOAL_DIR": str(goal_dir)}
 
 
-def provision_worktree(project, goal_id, goal_dir, base, command):
+def provision_worktree(project, goal_id, goal_dir, base, command, branch):
     worktree = worktree_path(project, goal_id)
     if command is not None:
-        env = {**os.environ, **worktree_environment(project, worktree, goal_dir)}
+        env = {**os.environ, **worktree_environment(project, worktree, goal_dir), "TMGOAL_BRANCH": branch}
         subprocess.run([*command, goal_id, base], cwd=project, env=env, check=True,
                        capture_output=True, text=True)
     else:
         git = ["git", "-C", str(project)]
-        branch = f"goals/{goal_id}"
         existing_branch = subprocess.run(
             [*git, "rev-parse", "--verify", f"refs/heads/{branch}"], capture_output=True, text=True,
         )

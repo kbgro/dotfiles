@@ -56,8 +56,13 @@ directory is `Projects` beside the wiki directory. The picker remembers the
 project and reuses its registered `<project>-wt/<goal-id>` worktree. If the
 worktree is missing, `Alt+e` opens an fzf picker for the project's worktrees.
 Select a worktree to start from its checked-out commit, choose the suggested
-default, or enter a branch or commit manually. The plain Git path creates a
-branch named `goals/<goal-id>`. From a script, use
+default, or enter a branch or commit manually. Choose `feature`, `bugfix`,
+`chore`, or `release` when adding a goal with `Ctrl+n`, or pass
+`tmgoal add --branch-type <type>` from a script. Feature is the default for
+new goals and older goals without a saved type. Branches use
+`<prefix>/<goal-id>-<title-slug>` with prefixes `feature`, `fix`, `chore`, and
+`release`. Existing `goals/<goal-id>` branches can still be reopened.
+From a script, use
 `tmgoal open-code <goal-id> --base <ref>` to supply the starting point.
 
 Projects can provide their own provisioning command in
@@ -65,7 +70,8 @@ Projects can provide their own provisioning command in
 checkout directory name. Values are command argument arrays, such as
 `{"ExampleApp": ["example-tool", "new", "--goal"]}`. The command runs from
 the main checkout with the goal ID and resolved starting commit appended.
-It receives `TMGOAL_PROJECT_DIR`, `TMGOAL_WORKTREE`, and `TMGOAL_GOAL_DIR`.
+It receives `TMGOAL_PROJECT_DIR`, `TMGOAL_WORKTREE`, `TMGOAL_GOAL_DIR`, and
+`TMGOAL_BRANCH` (the branch to create or reuse).
 It must provision the specified registered worktree and return success before
 the picker opens it. Press `Alt+e` again to retry a failed setup. To override
 the configuration location, set `TMGOAL_PROJECT_TOOLS_FILE`.

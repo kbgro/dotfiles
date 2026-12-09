@@ -66,6 +66,23 @@ class GoalTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in (self.wiki / "goals").glob("local-*")),
                          ["local-001-research-queuing", "local-002-research-logging"])
 
+    def test_ctrl_n_saves_the_selected_branch_type(self):
+        fzf = self.wiki / "fzf"
+        fzf.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *'Branch type > '*) grep -x release ;;\n"
+            "  *) if [ ! -d \"$VIMWIKI_PATH/goals/local-001-ship-storage\" ]; then\n"
+            "       printf 'ctrl-n\\n'; else exit 130; fi ;;\n"
+            "esac\n"
+        )
+        fzf.chmod(0o755)
+        self.env["PATH"] = f"{self.wiki}:{self.env['PATH']}"
+        result = self.run_goal("picker", input="Ship storage\nExampleApp\n\nRelease verified\n\n\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.wiki / "goals/local-001-ship-storage/index.md"
+        self.assertIn('"branch_type": "release"', page.read_text())
+
     def test_delete_requires_confirmation_and_keeps_the_goal_recoverable(self):
         title = "Review queue"
         add = ("add", "--due", "6h", "--budget", "1h", "--done-when", "Verified")
@@ -237,6 +254,11 @@ class GoalTests(unittest.TestCase):
         missing_base = self.run_goal("open-code", "4200", "--socket", tmux_socket)
         self.assertNotEqual(missing_base.returncode, 0)
         self.assertIn("Pass --base", missing_base.stderr)
+        legacy_page = self.wiki / "goals/4200-work-item-4200/index.md"
+        header, body = legacy_page.read_text().split("\n", 1)
+        metadata = json.loads(header.removeprefix("<!-- tmgoal ").removesuffix(" -->"))
+        metadata.pop("branch_type", None)
+        legacy_page.write_text(f"<!-- tmgoal {json.dumps(metadata)} -->\n{body}")
         self.goal("open-code", "4200", "--base", "HEAD~1", "--socket", tmux_socket)
         created = projects / "ExampleApp-wt" / "4200"
         for link in (goal_docs, worktree_docs, created / "docs/superpowers",
@@ -249,7 +271,7 @@ class GoalTests(unittest.TestCase):
         self.assertEqual((goal_dir / "docs/other.md").read_text(), "other goal docs")
         self.assertTrue((shared / "designs").is_dir())
         self.assertEqual(subprocess.check_output([*git, "-C", str(created), "branch", "--show-current"],
-                                                 text=True).strip(), "goals/4200")
+                                                 text=True).strip(), "feature/4200-work-item-4200")
         starting_commit = subprocess.check_output([*git, "rev-parse", "HEAD~1"], text=True)
         self.assertEqual(subprocess.check_output(["git", "-C", str(created), "rev-parse", "HEAD"],
                                                  text=True), starting_commit)
@@ -466,7 +488,7 @@ class GoalTests(unittest.TestCase):
         tmux_socket = str(self.wiki / "tmux.sock")
         self.addCleanup(lambda: subprocess.run(["tmux", "-S", tmux_socket, "kill-server"],
                                                capture_output=True))
-        self.goal("add", "--id", "4107", "--area", "ExampleApp", "--due", "6h",
+        self.goal("add", "--id", "4107", "--area", "ExampleApp", "--due", "6h", "--branch-type", "bugfix",
                   "--budget", "1h", "--done-when", "Verified", "Retry handling")
         self.goal("open-code", "4107", "--prompt-project", "--socket", tmux_socket)
 
@@ -475,7 +497,7 @@ class GoalTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["git", "-C", str(created), "rev-parse", "HEAD"]),
                          source_commit)
         self.assertEqual(subprocess.check_output(["git", "-C", str(created), "branch", "--show-current"],
-                                                 text=True).strip(), "goals/4107")
+                                                 text=True).strip(), "fix/4107-retry-handling")
 
     def test_project_tool_retries_setup_before_opening_a_partially_created_worktree(self):
         project = self.wiki / "Projects" / "Library"
@@ -493,16 +515,18 @@ class GoalTests(unittest.TestCase):
             "goal_id, base = sys.argv[1:]\n"
             "worktree = Path(os.environ['TMGOAL_WORKTREE'])\n"
             "assert worktree.name == goal_id == 'local-001'\n"
+            "branch = os.environ['TMGOAL_BRANCH']\n"
+            "assert branch == 'chore/local-001-check-api'\n"
             "goal = Path(os.environ['TMGOAL_GOAL_DIR'])\n"
             "assert (goal / 'index.md').is_file()\n"
             "if not worktree.exists():\n"
             "    subprocess.run(['git', '-C', os.environ['TMGOAL_PROJECT_DIR'], 'worktree', 'add', "
-            "'--detach', str(worktree), base], check=True, capture_output=True)\n"
+            "'-b', branch, str(worktree), base], check=True, capture_output=True)\n"
             "    sys.exit('Example setup failed')\n"
             "(worktree / 'tool-ready').touch()\n"
         )
         Path(self.env["TMGOAL_PROJECT_TOOLS_FILE"]).write_text(json.dumps({"Library": [sys.executable, str(tool)]}))
-        self.goal("add", "--area", "Library", "--due", "6h", "--budget", "1h",
+        self.goal("add", "--area", "Library", "--due", "6h", "--budget", "1h", "--branch-type", "chore",
                   "--done-when", "Verified", "Check API")
         tmux_socket = str(self.wiki / "tmux.sock")
         tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
