@@ -16,9 +16,9 @@ import time
 
 sys.dont_write_bytecode = True
 from tmgoal_docs import share_project_docs
-from tmgoal_project import (base_commit, default_base, existing_worktree, project_for_area,
+from tmgoal_project import (base_commit, default_base, existing_worktree, project_debug_processes, project_for_area,
                             project_runner, project_tool, projects_directory, provision_worktree,
-                            resolve_project, worktree_environment)
+                            registered_worktrees, resolve_project, worktree_environment)
 from tmgoal_timing import Client, Timing, foreground_client, write_text
 
 
@@ -98,6 +98,10 @@ class Goal:
     def completed_on(self):
         return self.metadata.get("completed_on")
 
+    @property
+    def deleted_on(self):
+        return self.metadata.get("deleted_on")
+
     def save(self):
         metadata = json.dumps(self.metadata, ensure_ascii=False).replace("--", r"\u002d\u002d")
         write_text(self.page, f"{METADATA_PREFIX}{metadata} -->\n{self.body}")
@@ -133,7 +137,7 @@ class Wiki:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
-    def all_goals(self):
+    def all_goals(self, *, include_deleted=False):
         goals = {}
         for page in sorted(self.goals.glob("*/index.md")):
             goal = Goal.read(page)
@@ -141,7 +145,9 @@ class Wiki:
                 if goal.id in goals:
                     raise ValueError(f"Multiple goal pages use ID {goal.id}.")
                 goals[goal.id] = goal
-        return goals
+        if include_deleted:
+            return goals
+        return {goal_id: goal for goal_id, goal in goals.items() if not goal.deleted_on}
 
     def find_goal(self, goal_id):
         if not re.fullmatch(r"(?:local-)?[0-9]+", goal_id):
@@ -153,7 +159,7 @@ class Wiki:
             goal = Goal.read(page)
         except FileNotFoundError:
             return None
-        return goal if goal is not None and goal.id == goal_id else None
+        return goal if goal is not None and goal.id == goal_id and not goal.deleted_on else None
 
     def is_open(self, goal_id):
         try:
@@ -174,7 +180,7 @@ class Wiki:
                 goal = Goal.read(self.root / path)
             except (FileNotFoundError, ValueError):
                 continue
-            if goal:
+            if goal and not goal.deleted_on:
                 total += 1
                 done += bool(goal.completed_on)
         return done, total
@@ -194,7 +200,7 @@ class Wiki:
             raise ValueError("An ADO item ID must be a positive integer.")
         budget_minutes = duration(budget)
         deadline = datetime.now().astimezone() + timedelta(minutes=duration(due))
-        goals = self.all_goals()
+        goals = self.all_goals(include_deleted=True)
         local_ids = [int(goal_id[6:]) for goal_id in goals if re.fullmatch(r"local-\d+", goal_id)]
         goal_id = ado_id or f"local-{max(local_ids, default=0) + 1:03d}"
         if goal_id in goals:
@@ -291,6 +297,42 @@ def goal_project(wiki, goal):
     return goal.metadata.get("project") or project_for_area(goal.metadata["area"], wiki.root)
 
 
+def choose_worktree_base(project, goal_id):
+    suggested = default_base(project, goal_id)
+    branch_heading = "BRANCH / REF"
+    branch_width = len(branch_heading)
+    commit_width = 12
+    worktrees = []
+    for worktree in registered_worktrees(project):
+        commit = worktree.get("HEAD")
+        if not commit or "prunable" in worktree:
+            continue
+        branch = worktree.get("branch", "").removeprefix("refs/heads/") or "(detached HEAD)"
+        branch_width = max(branch_width, len(branch))
+        worktrees.append((branch, commit, worktree["worktree"]))
+
+    columns = f"{branch_heading:<{branch_width}}  {'COMMIT':<{commit_width}}  WORKTREE"
+    choices = {f"Default ({suggested})": suggested}
+    for branch, commit, path in worktrees:
+        row = f"{branch:<{branch_width}}  {commit[:commit_width]:<{commit_width}}  {path}"
+        choices[row] = commit
+    manual = "Enter a branch or commit manually"
+    result = subprocess.run(
+        ["fzf", "--layout=reverse", "--border", "--no-multi", "--no-sort",
+         "--read0", "--print0", "--prompt=Start worktree from > ",
+         f"--header=Enter to select   Esc to cancel\n{columns}"],
+        input="\0".join([*choices, manual]) + "\0", capture_output=True, text=True,
+    )
+    if result.returncode in (1, 130):
+        return None
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "fzf could not open the worktree picker.")
+    selected = result.stdout.removesuffix("\0")
+    if selected == manual:
+        return input(f"Start worktree from [{suggested}] (Ctrl+C to cancel): ").strip() or suggested
+    return choices[selected]
+
+
 def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=None,
                    interactive=False, attach=False):
     project = project or goal_project(wiki, goal)
@@ -299,7 +341,9 @@ def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=N
     if project is not None:
         project = resolve_project(project, wiki.root)
     checkout = existing_worktree(project, goal.id) if project is not None else None
-    needs_popup = project is None or pending.exists() or (checkout is None and base is None)
+    retrying = pending.exists()
+    needs_base = checkout is None and base is None
+    needs_popup = project is None or retrying or needs_base
     if interactive and client and not sys.stdin.isatty() and needs_popup:
         tmux = ["tmux", "-S", socket] if socket else ["tmux"]
         args = [sys.executable, str(Path(__file__).resolve()), "open-code", goal.id,
@@ -310,7 +354,10 @@ def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=N
             args.extend(("--project", str(project)))
         if base is not None:
             args.append(f"--base={base}")
-        subprocess.run([*tmux, "display-popup", "-E", "-E", "-c", client, shlex.join(args)], check=True)
+        popup = [*tmux, "display-popup", "-E", "-E", "-c", client]
+        if needs_base and not retrying:
+            popup.append("-B")
+        subprocess.run([*popup, shlex.join(args)], check=True)
         return True
 
     if project is None:
@@ -324,8 +371,9 @@ def open_goal_code(wiki, goal, *, client=None, socket=None, project=None, base=N
     if checkout is None and base is None and not pending.exists():
         if not interactive:
             raise ValueError("This goal has no worktree. Pass --base with a branch or commit to create one.")
-        suggested = default_base(project, goal.id)
-        base = input(f"Start worktree from [{suggested}] (Ctrl+C to cancel): ").strip() or suggested
+        base = choose_worktree_base(project, goal.id)
+        if base is None:
+            return False
 
     with (goal_dir / ".worktree.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -479,9 +527,10 @@ def run_goal_project(wiki, goal, client, socket):
     if project is None:
         raise ValueError("Use Alt+E to associate a project with this goal first.")
     project = resolve_project(project, wiki.root)
-    command = project_runner(project)
-    if command is None:
+    runner = project_runner(project)
+    if runner is None:
         raise ValueError(f"No Run tool configured for {project.name}.")
+    command, preflight, dashboard = runner
     checkout = existing_worktree(project, goal.id)
     if checkout is None or (goal.page.parent / ".worktree-setup").exists():
         raise ValueError("Use Alt+E to finish setting up this goal's worktree first.")
@@ -500,6 +549,26 @@ def run_goal_project(wiki, goal, client, socket):
         capture_output=True, text=True,
     ).stdout.strip() if pane else ""
     new_pane = not state
+    env = worktree_environment(project, checkout, goal.page.parent)
+    env["TMGOAL_GOAL_ID"] = goal.id
+    if preflight and (new_pane or state == "1"):
+        check = [goal.id if arg == "{goal_id}" else arg for arg in preflight]
+        result = subprocess.run(check, cwd=checkout, env={**os.environ, **env},
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if result.returncode:
+            message = result.stderr.strip() or result.stdout.strip() or "Run preflight failed."
+            if not client:
+                raise ValueError(message)
+            if state == "1":
+                current = subprocess.check_output(
+                    [*tmux, "display-message", "-p", "-c", client, "#{pane_id}"], text=True,
+                ).strip()
+                if current == pane:
+                    subprocess.run([*tmux, "switch-client", "-c", client, "-t", f"{session}:=goal"],
+                                   check=True)
+            subprocess.run([*tmux, "display-message", "-l", "-d", "7500", "-c", client,
+                            " ".join(message.splitlines())], check=True)
+            return
     if new_pane:
         window, pane = subprocess.check_output(
             [*tmux, "new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}",
@@ -511,10 +580,17 @@ def run_goal_project(wiki, goal, client, socket):
         subprocess.run([*tmux, "switch-client", "-c", client, "-t", f"{session}:{window}"],
                        check=True, capture_output=True, text=True)
     if new_pane or state == "1":
-        env = worktree_environment(project, checkout, goal.page.parent)
-        env["TMGOAL_GOAL_ID"] = goal.id
         argv = [goal.id if arg == "{goal_id}" else arg for arg in command]
-        launch = [*tmux, "respawn-pane"]
+        if dashboard is not None:
+            launcher = Path(__file__).resolve().with_name("tmgoal-run-dashboard")
+            if "restart" in dashboard:
+                dashboard["restart"] = [goal.id if arg == "{goal_id}" else arg for arg in dashboard["restart"]]
+            argv = [str(launcher), json.dumps({**dashboard, "command": argv})]
+        footer = ("#{?pane_dead_signal,Run stopped (signal #{pane_dead_signal}).,"
+                  "#{?#{==:#{pane_dead_status},0},Run finished successfully.,"
+                  "Run failed (exit #{pane_dead_status}).}}")
+        launch = [*tmux, "set-option", "-w", "-t", window, "remain-on-exit-format", footer,
+                  ";", "respawn-pane"]
         if new_pane:
             launch.append("-k")
         launch.extend(("-t", pane, "-c", str(checkout)))
@@ -641,7 +717,8 @@ def goal_status_row(wiki, goal_id, styled=False, code_dir="", width=0):
 
 
 def choose(goals, timing, idle):
-    header = "Ctrl+N Add   Enter Open session   Ctrl+E Edit goal   Alt+E Open code   Ctrl+D Mark done"
+    header = ("Ctrl+N Add   Enter Open session   Ctrl+E Edit goal   Alt+E Open code\n"
+              "Ctrl+D Mark done   Alt+D Delete")
     columns = (f"{'STATUS':<14} {'AREA':<13} {'DUE':<15} {'SPENT / BUDGET':<18} "
                f"{'LAST WORKED':<13} {'STEPS':<5} GOAL")
     now = datetime.now().astimezone()
@@ -656,7 +733,7 @@ def choose(goals, timing, idle):
         rows.append(f"{goal.id}\t{goal.page}\t{row}")
     result = subprocess.run(
         ["fzf", "--layout=reverse", "--border", "--no-multi", "--prompt=Goals > ",
-         "--delimiter=\t", "--with-nth=3..", "--expect=enter,ctrl-n,ctrl-e,alt-e,ctrl-d",
+         "--delimiter=\t", "--with-nth=3..", "--expect=enter,ctrl-n,ctrl-e,alt-e,ctrl-d,alt-d",
          f"--header={header}\n{columns}", "--preview=sed '1,2d' -- {2}",
          "--preview-window=down:40%:wrap"],
         input="\n".join(rows) + ("\n" if rows else ""), capture_output=True, text=True,
@@ -685,6 +762,20 @@ def add_interactive(wiki, day):
         wiki.link_goals(day, [goal])
 
 
+def delete_goal(wiki, goal_id):
+    goal = wiki.find_goal(goal_id)
+    if goal is None:
+        raise ValueError(f"No goal with ID {goal_id}.")
+    answer = input(f'Delete goal {goal_id} "{goal.title}"? [y/N]: ').strip().lower()
+    if answer not in ("y", "yes"):
+        return
+    with wiki.locked():
+        goal = wiki.find_goal(goal_id)
+        if goal is not None:
+            goal.metadata["deleted_on"] = str(date.today())
+            goal.save()
+
+
 def picker(wiki, client, attach=False):
     attach = attach and not client
     while True:
@@ -699,6 +790,9 @@ def picker(wiki, client, attach=False):
                 continue
             if not goal_id:
                 return
+            if key == "alt-d":
+                delete_goal(wiki, goal_id)
+                continue
             if key == "alt-e":
                 selected = next(goal for goal in goals if goal.id == goal_id)
                 if open_goal_code(wiki, selected, client=client, interactive=True, attach=attach):
@@ -719,6 +813,20 @@ def picker(wiki, client, attach=False):
             input("Press Enter to return to Goals.")
 
 
+def debug_processes():
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if root.returncode:
+        return 3  # The client can offer its ordinary process picker.
+    worktree = Path(root.stdout.rstrip("\n"))
+    project = Path(next(registered_worktrees(worktree))["worktree"])
+    command = project_debug_processes(project)
+    if command is None:
+        return 3
+    env = {**os.environ, "TMGOAL_PROJECT_DIR": str(project), "TMGOAL_WORKTREE": str(worktree)}
+    subprocess.run(command, check=True, cwd=worktree, env=env, stdin=subprocess.DEVNULL)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -734,6 +842,7 @@ def main():
     status.add_argument("--code-dir", default="")
     status.add_argument("--width", type=int, default=0)
     commands.add_parser("todo-count")
+    commands.add_parser("debug-processes", help="list the current checkout's configured debugger targets")
     installer = commands.add_parser("install-status")
     installer.add_argument("--socket")
     add = commands.add_parser("add")
@@ -744,8 +853,8 @@ def main():
         add.add_argument(f"--{field}", required=True)
     listing = commands.add_parser("list")
     listing.add_argument("--date", type=date.fromisoformat, default=date.today())
-    done = commands.add_parser("done")
-    done.add_argument("id")
+    for command in ("done", "delete", "restore"):
+        commands.add_parser(command).add_argument("id")
     for command in ("open", "open-notes", "open-code", "open-shell", "run"):
         launch = commands.add_parser(command)
         launch.add_argument("id")
@@ -756,6 +865,8 @@ def main():
             launch.add_argument("--base")
             launch.add_argument("--prompt-project", action="store_true")
     args = parser.parse_args()
+    if args.command == "debug-processes":
+        return debug_processes()
     wiki = Wiki(Path(os.environ.get("VIMWIKI_PATH", "~/docs")).expanduser().resolve())
     if args.command == "picker":
         picker(wiki, args.client, attach=args.attach)
@@ -782,6 +893,9 @@ def main():
         open_goal_code(wiki, goal, client=args.client, socket=args.socket, project=args.project,
                        base=args.base, interactive=args.prompt_project)
         return
+    if args.command == "delete":
+        delete_goal(wiki, args.id)
+        return
     with wiki.locked():
         if args.command == "add":
             goal = wiki.add(args.title, args.area, args.due, args.budget, args.done_when, args.id)
@@ -796,6 +910,12 @@ def main():
                 budget = display_duration(goal.metadata["budget_minutes"])
                 used = f"{display_elapsed(spent)} / {budget}"
                 print(f"{goal.id}\t{goal.title}\t{status}\t{goal.due(now)}\t{used}\t{last}")
+        elif args.command == "restore":
+            goal = wiki.all_goals(include_deleted=True).get(args.id)
+            if goal is None or not goal.deleted_on:
+                raise ValueError(f"No deleted goal with ID {args.id}.")
+            del goal.metadata["deleted_on"]
+            goal.save()
         else:
             goal = wiki.all_goals().get(args.id)
             if goal is None:
@@ -814,7 +934,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (EOFError, KeyboardInterrupt):
         sys.exit(130)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

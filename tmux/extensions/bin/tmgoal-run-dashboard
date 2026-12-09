@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Display project startup output and service logs in a split tmux window."""
+import curses
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+
+STARTUP = ("startup", "Startup output")
+ACTIVE_STATES = {"Healthy", "Running", "Starting", "Unhealthy"}
+SCRIPT = str(Path(__file__).resolve())
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def startup_directory(command):
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    identity = json.dumps([str(Path.cwd().resolve()), os.environ.get("TMGOAL_GOAL_ID"), command])
+    directory = root / "tmgoal" / "dashboard" / sha256(identity.encode()).hexdigest()[:24]
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory
+
+
+def service_rows(spec, output):
+    rows = (line.split("\t", 3) for line in output.splitlines())
+    return [(row + [""])[:4] for row in rows if len(row) >= 3 and row[0] in spec["logs"]]
+
+
+def startup_skip_reason(spec):
+    try:
+        status = subprocess.run(spec["status"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "Status unavailable"
+    rows = service_rows(spec, status.stdout)
+    if rows and all(state in ACTIVE_STATES for _, _, state, _ in rows):
+        return "Services already running"
+    return ""
+
+
+def run_startup(command, directory, lock_fd):
+    # The detached worker owns the lock until the command and its result are written.
+    try:
+        with (directory / "startup.log").open("w") as output:
+            try:
+                code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
+                                      stderr=subprocess.STDOUT).returncode
+            except OSError as error:
+                output.write(f"{error}\n")
+                code = 1
+            if code == 0:
+                output.write("\nRun finished successfully.\n")
+            else:
+                output.write(f"\nRun failed (exit {code}).\n")
+        result = directory / "result.tmp"
+        result.write_text(str(code), encoding="utf-8")
+        result.replace(directory / "result")
+    finally:
+        os.close(lock_fd)
+
+
+def follow(command, label, sidebar_pid):
+    print(f"{label} logs", flush=True)
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    ended = False
+    try:
+        while True:
+            try:
+                os.kill(sidebar_pid, 0)
+            except ProcessLookupError:
+                return
+            if not ended and process.poll() is not None:
+                print("\nLog stream ended. Select a service in the sidebar.", flush=True)
+                ended = True
+            time.sleep(0.25)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait()
+
+
+class Sidebar:
+    def __init__(self, spec, right_pane, directory):
+        self.spec = spec
+        self.right_pane = right_pane
+        self.directory = directory
+        self.log = directory / "startup.log"
+        self.lock = directory / "startup.lock"
+        self.result_file = directory / "result"
+        self.worker = None
+        self.status = None
+        self.rows = []
+        self.selection = STARTUP
+        self.displayed = STARTUP
+        self.notice = ""
+        self.result = "Idle"
+
+    def start(self, *, automatic=False):
+        with self.lock.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.notice = "Following startup already in progress"
+                return
+            if automatic:
+                self.notice = startup_skip_reason(self.spec)
+                if self.notice:
+                    return
+            self.result_file.unlink(missing_ok=True)
+            fd = lock.fileno()
+            command = self.spec["command"] if automatic else self.spec.get("restart", self.spec["command"])
+            args = [sys.executable, SCRIPT, "--run", json.dumps(command),
+                    str(self.directory), str(fd)]
+            self.worker = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, pass_fds=(fd,), start_new_session=True,
+            )
+        self.result = "Starting"
+        self.notice = ""
+
+    def check_run(self):
+        if self.worker is not None and self.worker.poll() is not None:
+            self.worker = None
+        try:
+            code = self.result_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            with self.lock.open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if self.result == "Starting":
+                        self.result = "Interrupted"
+                except BlockingIOError:
+                    self.result = "Starting"
+        else:
+            self.result = "Finished" if code == "0" else f"Exit {code}"
+            if self.notice == "Following startup already in progress":
+                self.notice = ""
+
+    def select(self, entry, *, restart_view=False):
+        if entry == self.displayed and not restart_view:
+            return
+        kind, name = entry
+        if kind == "startup":
+            args = ["tail", "--pid", str(os.getpid()), "-n", "+1", "-f", str(self.log)]
+        else:
+            command = [name if arg == "{service}" else arg for arg in self.spec["logs"][kind]]
+            args = [sys.executable, SCRIPT, "--follow", json.dumps(command), name, str(os.getpid())]
+        try:
+            tmux("respawn-pane", "-k", "-t", self.right_pane, shlex.join(["exec", *args]))
+        except subprocess.CalledProcessError:
+            self.notice = "The log pane is unavailable"
+            return
+        self.displayed = entry
+        self.notice = ""
+
+    def refresh(self):
+        now = time.monotonic()
+        if self.status is None and now >= self.next_status:
+            self.next_status = now + 2
+            try:
+                self.status = subprocess.Popen(
+                    self.spec["status"], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                )
+            except OSError:
+                self.notice = "Status unavailable"
+            self.status_started = now
+        if self.status is None:
+            return
+        if self.status.poll() is None and now - self.status_started < 5:
+            return
+        if self.status.poll() is None:
+            self.status.kill()
+        output, _ = self.status.communicate()
+        if self.status.returncode == 0:
+            self.rows = service_rows(self.spec, output)
+            if self.notice == "Status unavailable":
+                self.notice = ""
+        else:
+            self.notice = "Status unavailable"
+        self.status = None
+
+    def menu(self):
+        lines = [(STARTUP, STARTUP[1], self.result, "")]
+        for group in self.spec["logs"]:
+            lines.append((None, group.upper(), "", ""))
+            lines.extend(((kind, name), name, state, ports)
+                         for kind, name, state, ports in self.rows if kind == group)
+        return lines
+
+    def draw(self, screen, lines, colors):
+        screen.erase()
+        height, width = screen.getmaxyx()
+        if height < 4 or width < 12:
+            screen.refresh()
+            return {}
+        keys = [entry for entry, _, _, _ in lines]
+        if self.selection not in keys:
+            self.selection = STARTUP
+        position = keys.index(self.selection)
+        limit = width - 1
+        longest_ports = max(len(ports) for _, _, _, ports in lines)
+        ports_width = min(max(5, longest_ports), max(0, limit - 23)) if longest_ports else 0
+        show_ports = ports_width >= 5 and height >= 6
+        state_width = min(9, max(4, limit // 3))
+        ports_col = limit - ports_width
+        state_col = (ports_col - 2 if show_ports else limit) - state_width
+        name_width = max(1, state_col - 4)
+        first_row = 2 if show_ports else 1
+        space = height - first_row - 2
+        offset = max(0, position - space + 1)
+        target = os.environ.get("TMGOAL_GOAL_ID") or Path.cwd().name
+        screen.addnstr(0, 0, f"{self.spec['title']} / {target}", width - 1, curses.A_BOLD)
+        if show_ports:
+            screen.addnstr(1, 2, "SERVICE", name_width, curses.A_DIM)
+            screen.addnstr(1, state_col, "STATUS", state_width, curses.A_DIM)
+            screen.addnstr(1, ports_col, "PORTS", ports_width, curses.A_DIM)
+        clicks = {}
+        for y, (entry, name, state, ports) in enumerate(lines[offset:offset + space], first_row):
+            if entry is None:
+                screen.addnstr(y, 0, name, width - 1, curses.A_BOLD)
+                continue
+            clicks[y] = entry
+            selection = curses.A_REVERSE if entry == self.selection else 0
+            marker = ">" if entry == self.displayed else " "
+            screen.addnstr(y, 0, f"{marker} {name[:name_width]:<{name_width}}  ", state_col, selection)
+            screen.addnstr(y, state_col, state, state_width, selection | colors.get(state, 0))
+            if show_ports and ports:
+                visible_ports = ports if len(ports) <= ports_width else ports[:ports_width - 1] + "…"
+                screen.addnstr(y, ports_col, visible_ports, ports_width, selection | curses.A_BOLD)
+        selected_ports = lines[position][3]
+        footer = self.notice or (f"Ports: {selected_ports}" if selected_ports else "")
+        screen.addnstr(height - 2, 0, footer, limit)
+        screen.addnstr(height - 1, 0, "Enter select  r restart  q close", width - 1, curses.A_DIM)
+        screen.refresh()
+        return clicks
+
+    def loop(self, screen):
+        screen.timeout(150)
+        screen.keypad(True)
+        curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        colors = {}
+        if curses.has_colors():
+            try:
+                curses.use_default_colors()
+                for index, color in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+                    curses.init_pair(index, color, -1)
+                colors = {state: curses.color_pair(index) for index, states in enumerate(
+                    (("Healthy", "Running", "Finished"), ("Starting", "Stopped"), ("Unhealthy",)), 1)
+                    for state in states}
+            except curses.error:
+                pass
+        self.next_status = 0
+        self.start(automatic=True)
+        while True:
+            self.check_run()
+            self.refresh()
+            lines = self.menu()
+            clicks = self.draw(screen, lines, colors)
+            key = screen.getch()
+            if key in (curses.KEY_UP, curses.KEY_DOWN):
+                entries = [entry for entry, _, _, _ in lines if entry]
+                position = entries.index(self.selection)
+                position += -1 if key == curses.KEY_UP else 1
+                self.selection = entries[max(0, min(position, len(entries) - 1))]
+            elif key in (10, 13, curses.KEY_ENTER):
+                self.select(self.selection)
+            elif key == curses.KEY_MOUSE:
+                try:
+                    _, _, row, _, event = curses.getmouse()
+                except curses.error:
+                    continue
+                if row in clicks and event & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                    self.selection = clicks[row]
+                    self.select(self.selection)
+            elif key == ord("r"):
+                self.selection = STARTUP
+                self.start()
+                self.select(STARTUP, restart_view=True)
+            elif key == ord("q"):
+                tmux("kill-window", "-t", self.right_pane)
+                return
+
+
+def launch(spec):
+    command = spec["command"]
+    right_pane = os.environ.get("TMUX_PANE")
+    if not right_pane:
+        os.execvp(command[0], command)
+    directory = startup_directory(command)
+    log = directory / "startup.log"
+    log.touch()
+    flags = []
+    for key in ("TMGOAL_PROJECT_DIR", "TMGOAL_WORKTREE", "TMGOAL_GOAL_DIR", "TMGOAL_GOAL_ID",
+                "COMPOSE_PROJECT_NAME"):
+        if key in os.environ:
+            flags.extend(("-e", f"{key}={os.environ[key]}"))
+    args = [sys.executable, SCRIPT, "--sidebar", json.dumps(spec), right_pane, str(directory)]
+    try:
+        pane_width = int(tmux("display-message", "-p", "-t", right_pane, "#{pane_width}"))
+        if pane_width >= 40:
+            width = min(48, pane_width // 2)
+            sidebar_pid = tmux("split-window", "-h", "-b", "-d", "-l", str(width), "-P", "-F", "#{pane_pid}",
+                               "-t", right_pane, "-c", os.getcwd(), *flags, shlex.join(["exec", *args]))
+            os.execvp("tail", ["tail", "--pid", sidebar_pid, "-n", "+1", "-f", str(log)])
+        print("Widen the tmux window to open the run sidebar.", file=sys.stderr)
+    except subprocess.CalledProcessError as error:
+        print(error.stderr.strip() or "Could not open the run sidebar.", file=sys.stderr)
+    reason = startup_skip_reason(spec)
+    if reason:
+        print(reason, file=sys.stderr)
+    else:
+        os.execvp(command[0], command)
+
+
+def sidebar(spec, right_pane, directory):
+    def close(_signal, _frame):
+        raise SystemExit
+
+    signal.signal(signal.SIGHUP, close)
+    signal.signal(signal.SIGTERM, close)
+    panel = Sidebar(spec, right_pane, directory)
+    try:
+        tmux("set-option", "-p", "-t", os.environ["TMUX_PANE"], "remain-on-exit", "off")
+        curses.wrapper(panel.loop)
+    finally:
+        if panel.status is not None and panel.status.poll() is None:
+            panel.status.terminate()
+            panel.status.wait()
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "--sidebar":
+        sidebar(json.loads(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
+    elif mode == "--run":
+        run_startup(json.loads(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
+    elif mode == "--follow":
+        follow(json.loads(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
+    else:
+        launch(json.loads(mode))

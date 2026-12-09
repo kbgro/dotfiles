@@ -32,13 +32,15 @@ selected goal. Inside tmux, `prefix+O` opens the picker in a popup. Press
 `Ctrl+n` to add a goal with a deadline
 such as `6h`, a budget such as `1h`, and an optional Azure DevOps item ID.
 `Enter` opens or resumes the goal's tmux session. `Ctrl+e` opens the goal page,
-`Alt+e` opens its code, and `Ctrl+d` marks the goal done. The editor defaults
-to Neovim and can be changed with `TMGOAL_EDITOR`.
+`Alt+e` opens its code, `Ctrl+d` marks the goal done, and `Alt+d` deletes it
+after confirmation. Deleting hides the goal from the picker and counts while
+keeping its notes, diary links, and worktree. Use `tmgoal restore <goal-id>` to
+bring it back. The editor defaults to Neovim and can be changed with `TMGOAL_EDITOR`.
 
-Inside a goal session, press `Alt+e` for code or `Alt+n` for notes.
-Both shortcuts reuse their editor window. `Alt+e` asks for a project folder
-if one cannot be inferred. Outside goal sessions, tmux passes both keys to
-the active application.
+Inside a goal session, press `Alt+g` to return to the goal window, `Alt+e`
+for code, or `Alt+n` for notes. The code and notes shortcuts reuse their
+editor windows. `Alt+e` asks for a project folder if one cannot be inferred.
+Outside goal sessions, tmux passes these keys to the active application.
 
 Press `Alt+c` inside a goal session to open a new shell in its worktree.
 Use `Alt+e` first if the worktree still needs to be set up.
@@ -52,9 +54,10 @@ For code, the picker matches the goal's area to a Git checkout under
 `TMGOAL_PROJECTS_DIR` or asks for the project folder. The default project
 directory is `Projects` beside the wiki directory. The picker remembers the
 project and reuses its registered `<project>-wt/<goal-id>` worktree. If the
-worktree is missing, `Alt+e` asks for a starting branch or commit. It suggests
-the remote default branch if known, or `HEAD` otherwise. The plain Git path
-creates a branch named `goals/<goal-id>`. From a script, use
+worktree is missing, `Alt+e` opens an fzf picker for the project's worktrees.
+Select a worktree to start from its checked-out commit, choose the suggested
+default, or enter a branch or commit manually. The plain Git path creates a
+branch named `goals/<goal-id>`. From a script, use
 `tmgoal open-code <goal-id> --base <ref>` to supply the starting point.
 
 Projects can provide their own provisioning command in
@@ -74,10 +77,53 @@ its test script, for example `{"ExampleLib": ["./scripts/test"]}`.
 The command receives `TMGOAL_GOAL_ID`, `TMGOAL_PROJECT_DIR`,
 `TMGOAL_WORKTREE`, and `TMGOAL_GOAL_DIR`. Use an argument of `{goal_id}`
 if the tool takes the ID on its command line.
+To check whether a project can start before opening its run window, use an
+runner object with a `preflight` command, as in the example below.
+If the check fails, its message appears in the tmux status line.
+Set `debug_processes` on the runner to supply Neovim's attach picker. The
+command runs in the current checkout with
+`TMGOAL_PROJECT_DIR` and `TMGOAL_WORKTREE` set. Print one tab-separated
+`name<TAB>pid` row per attachable process. An empty result means no processes
+are available. Run `tmgoal debug-processes` from the checkout to see the rows.
 
 Project tools can live in `$VIMWIKI_PATH/tools` and be exposed on your
 `PATH` through symlinks in `~/.local/bin`. Keep any environment variables or
 local settings those tools expect on your machine.
+
+Set `dashboard` on a runner to show a status sidebar in the `Alt+r` window.
+Click a service or select it with the arrow keys and Enter to follow its logs.
+Choose **Startup output** to return to the launcher output. Press `r` to run
+the restart command or `q` to close the dashboard. If all reported services
+are active, the dashboard skips startup. If startup is already in progress,
+the dashboard follows its output.
+
+The `status` command prints tab-separated rows containing a service group,
+service name, state, and an optional list of published ports. Set `restart`
+to run a separate command when you press `r`. It accepts `{goal_id}` as an
+argument and defaults to the runner's `command`. Each `logs`
+entry maps a group to a command and
+replaces a `{service}` argument with the selected service name.
+
+For example, put this in `project-runners.json` and replace `ExampleApp`
+with your checkout directory name and the script arguments with your commands.
+
+```json
+{
+  "ExampleApp": {
+    "command": ["./scripts/dev", "up"],
+    "preflight": ["./scripts/dev", "check-up"],
+    "debug_processes": ["./scripts/dev", "debug-processes"],
+    "dashboard": {
+      "restart": ["./scripts/dev", "restart-app"],
+      "status": ["./scripts/dev", "status"],
+      "logs": {
+        "app": ["./scripts/dev", "logs", "{service}"],
+        "compose": ["./scripts/dev", "logs", "--compose", "{service}"]
+      }
+    }
+  }
+}
+```
 
 The `tmgoal-preview` tool launches the dotfiles checkout's tmux config with
 a separate server and disposable state. Exit the preview to return to the

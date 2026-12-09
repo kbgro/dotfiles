@@ -22,9 +22,9 @@ class GoalTests(unittest.TestCase):
                     "TMGOAL_PROJECT_TOOLS_FILE": str(self.wiki / "project-tools.json"),
                     "TMGOAL_PROJECT_RUNNERS_FILE": str(self.wiki / "project-runners.json")}
 
-    def run_goal(self, *args):
+    def run_goal(self, *args, input=None, cwd=None):
         return subprocess.run([sys.executable, str(SCRIPT), *args],
-                              env=self.env, capture_output=True, text=True)
+                              env=self.env, capture_output=True, text=True, input=input, cwd=cwd)
 
     def goal(self, *args):
         result = self.run_goal(*args)
@@ -65,6 +65,25 @@ class GoalTests(unittest.TestCase):
                       "--done-when", "Summarize findings", title)
         self.assertEqual(sorted(path.name for path in (self.wiki / "goals").glob("local-*")),
                          ["local-001-research-queuing", "local-002-research-logging"])
+
+    def test_delete_requires_confirmation_and_keeps_the_goal_recoverable(self):
+        title = "Review queue"
+        add = ("add", "--due", "6h", "--budget", "1h", "--done-when", "Verified")
+        page = Path(self.goal(*add, title).strip())
+        goal_id = "local-001"
+        result = self.run_goal("delete", goal_id, input="\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(title, self.goal("list"))
+
+        result = self.run_goal("delete", goal_id, input="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(title, self.goal("list"))
+        self.assertIn("0 open goals", self.goal("todo-count"))
+        self.assertIn(title, page.read_text())
+        self.assertIn("local-002", self.goal(*add, "Another goal"))
+
+        self.goal("restore", goal_id)
+        self.assertIn(title, self.goal("list"))
 
     def test_todo_count_includes_unfinished_goals_and_excludes_completed_goals(self):
         self.assertIn("0 open goals", self.goal("todo-count"))
@@ -284,8 +303,179 @@ class GoalTests(unittest.TestCase):
             self.assertEqual(state, "7")
             output = subprocess.check_output([*tmux, "capture-pane", "-p", "-S", "-", "-t", run], text=True)
             self.assertIn(f"{worktree}\n4107\n", output)
+            self.assertIn("Run failed (exit 7).", output)
+        runner[2] = "exit 0"
+        Path(self.env["TMGOAL_PROJECT_RUNNERS_FILE"]).write_text(json.dumps({"ExampleApp": runner}))
+        self.goal("run", "4107", "--socket", tmux_socket)
+        for _ in range(50):
+            output = subprocess.check_output([*tmux, "capture-pane", "-p", "-t", run], text=True)
+            if "Run finished successfully." in output:
+                break
+            time.sleep(0.02)
+        self.assertIn("Run finished successfully.", output)
         names = subprocess.check_output([*tmux, "list-windows", "-t", run, "-F", "#{window_name}"], text=True)
         self.assertEqual(names.splitlines().count("run"), 1)
+
+    def test_reopening_dashboard_reuses_in_progress_and_completed_startup(self):
+        project = self.wiki / "Projects" / "Library"
+        checkout = project.with_name("Library-wt") / "4107"
+        project.mkdir(parents=True)
+        self.env.update(TMGOAL_PROJECTS_DIR=str(project.parent), XDG_STATE_HOME=str(self.wiki / "state"))
+        git = ["git", "-C", str(project), "-c", "user.name=Goal test",
+               "-c", "user.email=goal@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (("init", "-q"), ("commit", "-qm", "Initial", "--allow-empty"),
+                     ("worktree", "add", "-qb", "goals/4107", str(checkout))):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+        command = ('echo started >> starts; echo "Startup has started"; '
+                   'for i in {1..200}; do [[ -e release ]] && exit 0; sleep .05; done; exit 1')
+        status = ["sh", "-c", 'test -e release && printf "app\\tapi\\tHealthy\\n"; exit 0']
+        runner = {"command": ["bash", "-c", command],
+                  "dashboard": {"status": status, "logs": {"app": ["true"]},
+                                "restart": ["sh", "-c", 'printf "%s\\n" "$1" > restarted; '
+                                            'echo "App restart completed"', "restart", "{goal_id}"]}}
+        Path(self.env["TMGOAL_PROJECT_RUNNERS_FILE"]).write_text(json.dumps({"Library": runner}))
+        socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        release = checkout / "release"
+        self.addCleanup(release.touch)
+        self.goal("add", "--id", "4107", "--area", "Library", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified", "Run dashboard")
+        target = "goals/4107-run-dashboard:run"
+
+        def startup_panes():
+            for _ in range(60):
+                panes = subprocess.check_output(
+                    [*tmux, "list-panes", "-t", target, "-F", "#{pane_id}"], text=True,
+                ).splitlines()
+                if len(panes) == 2:
+                    output = subprocess.check_output([*tmux, "capture-pane", "-pt", panes[1]], text=True)
+                    if "Startup has started" in output:
+                        return panes
+                time.sleep(0.025)
+            self.fail("The dashboard did not show startup output.")
+
+        def close_dashboard(pane):
+            subprocess.run([*tmux, "send-keys", "-t", pane, "q"], check=True)
+            for _ in range(60):
+                if subprocess.run([*tmux, "list-panes", "-t", target], capture_output=True).returncode:
+                    return
+                time.sleep(0.025)
+            self.fail("The dashboard did not close.")
+
+        def wait_for_sidebar(pane, text):
+            for _ in range(80):
+                output = subprocess.check_output([*tmux, "capture-pane", "-pt", pane], text=True)
+                if text in output:
+                    return
+                time.sleep(0.025)
+            self.fail(f"The dashboard did not show {text!r}.")
+
+        self.goal("run", "4107", "--socket", socket)
+        left, _ = startup_panes()
+        close_dashboard(left)
+
+        self.goal("run", "4107", "--socket", socket)
+        left, _ = startup_panes()
+        wait_for_sidebar(left, "Following startup already in progress")
+        release.touch()
+        self.assertEqual((checkout / "starts").read_text().splitlines(), ["started"])
+        wait_for_sidebar(left, "Finished")
+        close_dashboard(left)
+
+        self.goal("run", "4107", "--socket", socket)
+        left, right = startup_panes()
+        wait_for_sidebar(left, "Healthy")
+        self.assertEqual((checkout / "starts").read_text().splitlines(), ["started"])
+
+        subprocess.run([*tmux, "send-keys", "-t", left, "r"], check=True)
+        for _ in range(80):
+            output = subprocess.check_output([*tmux, "capture-pane", "-pt", right], text=True)
+            if "App restart completed" in output:
+                break
+            time.sleep(0.025)
+        else:
+            self.fail("The dashboard did not show output from the restart command.")
+        self.assertEqual((checkout / "restarted").read_text().strip(), "4107")
+        self.assertEqual((checkout / "starts").read_text().splitlines(), ["started"])
+
+    def test_debug_processes_uses_the_configured_tool_from_a_linked_checkout(self):
+        project, checkout = self.wiki / "Library", self.wiki / "linked checkout"
+        project.mkdir()
+        git = ["git", "-C", str(project), "-c", "user.name=Goal test",
+               "-c", "user.email=goal@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (("init", "-q"), ("commit", "-qm", "Initial", "--allow-empty"),
+                     ("worktree", "add", "-qb", "example", str(checkout))):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+        nested = checkout / "src"
+        nested.mkdir()
+        self.assertEqual(self.run_goal("debug-processes", cwd=nested).returncode, 3)
+
+        command = ["sh", "-c", 'test "$PWD" = "$TMGOAL_WORKTREE" && '
+                   'test "${TMGOAL_PROJECT_DIR##*/}" = Library && '
+                   'printf "Api\\t7123\\n"']
+        runner = {"command": ["false"], "debug_processes": command}
+        Path(self.env["TMGOAL_PROJECT_RUNNERS_FILE"]).write_text(json.dumps({"Library": runner}))
+        result = self.run_goal("debug-processes", cwd=nested)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Api\t7123\n")
+
+    def test_runner_preflight_blocks_launch_before_creating_run_window(self):
+        project = self.wiki / "Projects" / "Library"
+        checkout = project.with_name("Library-wt") / "4107"
+        project.mkdir(parents=True)
+        self.env["TMGOAL_PROJECTS_DIR"] = str(project.parent)
+        git = ["git", "-C", str(project), "-c", "user.name=Goal test",
+               "-c", "user.email=goal@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (("init", "-q"), ("commit", "-qm", "Initial", "--allow-empty"),
+                     ("worktree", "add", "-qb", "goals/4107", str(checkout))):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+        runner = {
+            "command": ["sh", "-c", "touch started"],
+            "preflight": ["sh", "-c", 'printf "Ports busy for %s at %s\\n" "$1" "$PWD" >&2; exit 1',
+                          "check", "{goal_id}"],
+        }
+        Path(self.env["TMGOAL_PROJECT_RUNNERS_FILE"]).write_text(json.dumps({"Library": runner}))
+        tmux_socket = str(self.wiki / "tmux.sock")
+        tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
+        self.addCleanup(lambda: subprocess.run([*tmux, "kill-server"], capture_output=True))
+        self.goal("add", "--id", "4107", "--area", "Library", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified", "Run checks")
+        self.goal("open", "4107", "--socket", tmux_socket)
+        result = self.run_goal("run", "4107", "--socket", tmux_socket)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Ports busy for 4107 at {checkout}", result.stderr)
+        windows = subprocess.check_output([*tmux, "list-windows", "-F", "#{window_name}"], text=True)
+        self.assertEqual(windows.splitlines(), ["goal"])
+        self.assertFalse((checkout / "started").exists())
+
+    def test_open_code_branches_from_the_selected_worktree(self):
+        project = self.wiki / "Projects" / "ExampleApp"
+        project.mkdir(parents=True)
+        source = project.parent / "source checkout"
+        git = ["git", "-C", str(project), "-c", "user.name=Goal test",
+               "-c", "user.email=goal@example.invalid", "-c", "commit.gpgsign=false"]
+        for args in (("init", "-q"), ("commit", "-qm", "Initial", "--allow-empty"),
+                     ("commit", "-qm", "Update", "--allow-empty"),
+                     ("worktree", "add", "-q", "--detach", str(source), "HEAD~1")):
+            subprocess.run([*git, *args], check=True, capture_output=True)
+        self.env.update(TMGOAL_PROJECTS_DIR=str(project.parent),
+                        TMGOAL_EDITOR="nvim -u NONE -i NONE -n",
+                        FZF_DEFAULT_OPTS="--filter='source checkout'",
+                        FZF_DEFAULT_OPTS_FILE="")
+        tmux_socket = str(self.wiki / "tmux.sock")
+        self.addCleanup(lambda: subprocess.run(["tmux", "-S", tmux_socket, "kill-server"],
+                                               capture_output=True))
+        self.goal("add", "--id", "4107", "--area", "ExampleApp", "--due", "6h",
+                  "--budget", "1h", "--done-when", "Verified", "Retry handling")
+        self.goal("open-code", "4107", "--prompt-project", "--socket", tmux_socket)
+
+        created = project.with_name("ExampleApp-wt") / "4107"
+        source_commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"])
+        self.assertEqual(subprocess.check_output(["git", "-C", str(created), "rev-parse", "HEAD"]),
+                         source_commit)
+        self.assertEqual(subprocess.check_output(["git", "-C", str(created), "branch", "--show-current"],
+                                                 text=True).strip(), "goals/4107")
 
     def test_project_tool_retries_setup_before_opening_a_partially_created_worktree(self):
         project = self.wiki / "Projects" / "Library"
