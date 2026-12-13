@@ -682,8 +682,7 @@ def track(wiki, socket):
 def goal_timing(goal, timing, now, idle):
     status = "Done" if goal.completed_on else timing.status(goal.id)
     spent = timing.spent(goal.id, now, idle)
-    last = timing.last_worked(goal.id)
-    return status, spent, display_last_worked(now - last if last is not None else None)
+    return status, spent, timing.last_worked(goal.id)
 
 
 def shorten_path(path, limit):
@@ -760,22 +759,29 @@ def goal_status_row(wiki, goal_id, styled=False, code_dir="", width=0):
 def choose(goals, timing, idle):
     header = ("Ctrl+N Add   Enter Open session   Ctrl+E Edit goal   Alt+E Open code\n"
               "Ctrl+D Mark done   Alt+D Delete")
-    columns = (f"{'STATUS':<14} {'AREA':<13} {'DUE':<15} {'SPENT / BUDGET':<18} "
-               f"{'LAST WORKED':<13} {'STEPS':<5} GOAL")
+    columns = ("STATUS", "AREA", "DUE", "SPENT / BUDGET", "LAST WORKED", "STEPS", "GOAL")
     now = datetime.now().astimezone()
     now_seconds = int(now.timestamp())
-    rows = []
+    entries = []
     for goal in goals:
         status, spent, last = goal_timing(goal, timing, now_seconds, idle)
         budget = display_duration(goal.metadata["budget_minutes"])
         used = f"{display_elapsed(spent)} / {budget}"
-        row = (f"{status:<14} {goal.metadata['area'][:13]:<13} {goal.due(now):<15} "
-               f"{used:<18} {last:<13} {goal.progress:<5} {goal.title}")
-        rows.append(f"{goal.id}\t{goal.page}\t{row}")
+        last_worked = display_last_worked(now_seconds - last if last is not None else None)
+        cells = (status, goal.metadata["area"], goal.due(now), used, last_worked, goal.progress, goal.title)
+        entries.append((last, goal, cells))
+    entries.sort(key=lambda entry: (entry[0] is not None, entry[0]), reverse=True)
+
+    widths = [max(map(len, column)) for column in zip(columns, *(cells for _, _, cells in entries))][:-1]
+
+    def format_row(cells):
+        return "  ".join([cell.ljust(width) for cell, width in zip(cells[:-1], widths)] + [cells[-1]])
+
+    rows = [f"{goal.id}\t{goal.page}\t{format_row(cells)}" for _, goal, cells in entries]
     result = subprocess.run(
-        ["fzf", "--layout=reverse", "--border", "--no-multi", "--prompt=Goals > ",
+        ["fzf", "--layout=reverse", "--border", "--no-multi", "--no-sort", "--prompt=Goals > ",
          "--delimiter=\t", "--with-nth=3..", "--expect=enter,ctrl-n,ctrl-e,alt-e,ctrl-d,alt-d",
-         f"--header={header}\n{columns}", "--preview=sed '1,2d' -- {2}",
+         f"--header={header}\n{format_row(columns)}", "--preview=sed '1,2d' -- {2}",
          "--preview-window=down:40%:wrap"],
         input="\n".join(rows) + ("\n" if rows else ""), capture_output=True, text=True,
     )

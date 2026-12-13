@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "tmgoal"
 
@@ -82,6 +82,47 @@ class GoalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         page = self.wiki / "goals/local-001-ship-storage/index.md"
         self.assertIn('"branch_type": "release"', page.read_text())
+
+    def test_picker_aligns_long_values_and_orders_goals_by_recency(self):
+        now = int(time.time())
+        old_page = Path(self.goal("add", "Older goal", "--id", "4107", "--area", "Storage Services",
+                                  "--due", "1h", "--budget", "1h", "--done-when", "Verified").strip())
+        self.goal("add", "Unstarted goal", "--id", "4200", "--due", "1h", "--budget", "1h",
+                  "--done-when", "Verified")
+        self.goal("add", "Recent goal", "--id", "4300", "--due", "6h", "--budget", "1h",
+                  "--done-when", "Verified")
+        contents = old_page.read_text()
+        overdue = datetime.fromtimestamp(now - 171_900).astimezone().isoformat()
+        old_page.write_text(re.sub(r'("deadline": )"[^"]+"', rf'\1"{overdue}"', contents))
+        (self.wiki / "goals/.timing.json").write_text(json.dumps({"goals": {
+            "4107": {"last_worked": now - 171_900},
+            "4300": {"last_worked": now - 30},
+        }}))
+
+        fzf = self.wiki / "fzf"
+        fzf.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" > \"$VIMWIKI_PATH/picker-options\"\n"
+            "cat > \"$VIMWIKI_PATH/picker-rows\"\n"
+            "exit 130\n"
+        )
+        fzf.chmod(0o755)
+        self.env["PATH"] = f"{self.wiki}:{self.env['PATH']}"
+        self.goal("picker")
+        options = (self.wiki / "picker-options").read_text().splitlines()
+        columns = next(line for line in options if line.startswith("STATUS"))
+        records = (self.wiki / "picker-rows").read_text().splitlines()
+        rows = {goal_id: row for goal_id, _, row in (line.split("\t", 2) for line in records)}
+
+        with self.subTest("alignment"):
+            row = rows["4107"]
+            for heading, value in (("AREA", "Storage Services"), ("DUE", "Overdue"),
+                                   ("SPENT / BUDGET", "0m / 1h"), ("GOAL", "Older goal")):
+                self.assertTrue(row.startswith(value, columns.index(heading)), row)
+            self.assertTrue(rows["4300"].startswith("Recent goal", columns.index("GOAL")))
+        with self.subTest("last worked order"):
+            self.assertEqual(list(rows), ["4300", "4107", "4200"])
+            self.assertIn("--no-sort", options)
 
     def test_delete_requires_confirmation_and_keeps_the_goal_recoverable(self):
         title = "Review queue"
