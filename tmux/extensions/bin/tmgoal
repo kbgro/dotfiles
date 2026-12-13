@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -538,6 +539,30 @@ def open_goal_shell(wiki, goal, client, socket):
                        check=True, capture_output=True, text=True)
 
 
+def open_goal_terminal(wiki, goal, client, socket):
+    directory = goal.page.parent
+    project = goal_project(wiki, goal)
+    if project is not None:
+        directory = resolve_project(project, wiki.root)
+        if not (goal.page.parent / ".worktree-setup").exists():
+            directory = existing_worktree(directory, goal.id) or directory
+
+    server = hashlib.sha256(os.fsencode(socket)).hexdigest()[:16]
+    session = hashlib.sha256(os.fsencode(goal.page.parent)).hexdigest()[:16]
+    # Keep popup shells out of the main server's session pickers and snapshots.
+    attach = ["env", "-u", "TMUX", "tmux", "-L", f"tmgoal-terminal-{server}", "-f", "/dev/null",
+              "set-option", "-g", "status", "off", ";",
+              "set-option", "-g", "prefix", "C-a", ";",
+              "set-option", "-g", "mouse", "on", ";",
+              "set-option", "-g", "mode-keys", "vi", ";",
+              "bind-key", "[", "copy-mode", ";",
+              "bind-key", "-n", "M-t", "detach-client", ";",
+              "new-session", "-A", "-s", session, "-c", str(directory)]
+    subprocess.run(["tmux", "-S", socket, "display-popup", "-c", client,
+                    "-E", "-x", "C", "-y", "0", "-w", "90%", "-h", "55%",
+                    "-T", " Goal terminal ", shlex.join(attach)], check=True)
+
+
 def run_goal_project(wiki, goal, client, socket):
     project = goal_project(wiki, goal)
     if project is None:
@@ -883,6 +908,10 @@ def main():
     listing.add_argument("--date", type=date.fromisoformat, default=date.today())
     for command in ("done", "delete", "restore"):
         commands.add_parser(command).add_argument("id")
+    terminal = commands.add_parser("terminal", help="show a goal's floating terminal in tmux")
+    terminal.add_argument("id")
+    terminal.add_argument("--client", required=True)
+    terminal.add_argument("--socket", required=True, help=argparse.SUPPRESS)
     for command in ("open", "open-notes", "open-code", "open-shell", "run"):
         launch = commands.add_parser(command)
         launch.add_argument("id")
@@ -913,6 +942,12 @@ def main():
         return
     if args.command == "install-status":
         install_status(wiki, args.socket)
+        return
+    if args.command == "terminal":
+        goal = wiki.find_goal(args.id)
+        if goal is None:
+            raise ValueError(f"No goal with ID {args.id}.")
+        open_goal_terminal(wiki, goal, args.client, args.socket)
         return
     if args.command == "open-code":
         goal = wiki.find_goal(args.id)

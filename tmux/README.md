@@ -45,6 +45,12 @@ Outside goal sessions, tmux passes these keys to the active application.
 Press `Alt+c` inside a goal session to open a new shell in its worktree.
 Use `Alt+e` first if the worktree still needs to be set up.
 
+Press `Alt+t` inside a goal session to show or hide its floating terminal.
+On first open, it starts in the ready goal worktree, the existing project
+checkout, or the goal folder. Opening it does not create a Git branch.
+The shell and its commands keep running while hidden. Run `exit` in the
+popup to end the shell.
+
 Press `Alt+r` inside a goal session to run its project tool from the goal's
 existing worktree. The `run` window keeps the output after the command exits.
 Press `Alt+r` again to rerun it in the same window or return to it while
