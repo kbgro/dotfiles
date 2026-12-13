@@ -25,9 +25,11 @@ require("configs.theme")
 --
 vim.pack.add({
   "https://github.com/lewis6991/gitsigns.nvim",
+  "https://github.com/tpope/vim-fugitive",
 })
 
 require("configs.gitsigns")
+require("configs.fugitive")
 
 -- Tree Sitter
 --

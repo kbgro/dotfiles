@@ -26,6 +26,12 @@ require("tokyonight").setup ({
     hl.CursorLine = { bg = '#010b17' }
     hl.DapCurrentLine = { bg = '#30291e' }
 
+    -- Keep diff changes distinct against the transparent editor background.
+    hl.DiffAdd = { fg = '#d5f5df', bg = '#244b35' }
+    hl.DiffChange = { fg = '#e5e8f2', bg = '#353d59' }
+    hl.DiffDelete = { fg = '#ffd9dc', bg = '#5a2c36' }
+    hl.DiffText = { fg = '#ffffff', bg = '#73522b', bold = true }
+
     -- Status line
     hl.StatusLine = { bg = 'none' }
 

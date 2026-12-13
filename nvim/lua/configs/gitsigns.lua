@@ -17,7 +17,7 @@ require("gitsigns").setup({
     topdelete = { text = '' },
     changedelete = { text = '┃' },
   },
-  on_attach = function(buffer)
+  on_attach = function(bufnr)
     local gitsigns = require('gitsigns')
 
     local function map(mode, l, r, opts)
@@ -31,7 +31,7 @@ require("gitsigns").setup({
       if vim.wo.diff then
         vim.cmd.normal({']c', bang = true})
       else
-        gitsigns.nav_hunk('next')
+        gitsigns.nav_hunk('next', { target = 'all' })
       end
     end)
 
@@ -39,7 +39,7 @@ require("gitsigns").setup({
       if vim.wo.diff then
         vim.cmd.normal({'[c', bang = true})
       else
-        gitsigns.nav_hunk('prev')
+        gitsigns.nav_hunk('prev', { target = 'all' })
       end
     end)
 
