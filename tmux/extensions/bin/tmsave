@@ -18,7 +18,9 @@ mkdir -p "$state"
 exec 9>"$state/lock"
 flock -n 9 || exit 0 # every attached session's status bar runs this; one save at a time
 tmp=$(mktemp "$state/snapshot.XXXXXX")
-tmux list-panes -a -F '#{session_name}	#{window_index}	#{window_name}	#{automatic-rename}	#{window_active}	#{window_width}	#{window_height}	#{window_layout}	#{pane_index}	#{pane_active}	#{pane_current_path}	#{pane_current_command}' \
+pane_format=$'#{session_name}\t#{window_index}\t#{window_name}\t#{automatic-rename}\t#{window_active}\t#{window_width}\t#{window_height}\t#{window_layout}\t#{pane_index}\t#{pane_active}\t#{pane_current_path}\t#{?pane_current_command,#{pane_current_command}, }'
+editor_format='#{?@goal-code-path,code:#{@goal-code-path},#{?@goal-notes-path,notes:#{@goal-notes-path},}}'
+tmux list-panes -a -F "$pane_format"$'\t'"$editor_format" \
     > "$tmp" 2>/dev/null
 [[ -s $tmp ]] || { rm -f "$tmp"; exit 1; } # no server or no panes: keep the old snapshot
 

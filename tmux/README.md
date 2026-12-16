@@ -37,6 +37,15 @@ after confirmation. Deleting hides the goal from the picker and counts while
 keeping its notes, diary links, and worktree. Use `tmgoal restore <goal-id>` to
 bring it back. The editor defaults to Neovim and can be changed with `TMGOAL_EDITOR`.
 
+Both `Ctrl+d` and `tmgoal done <goal-id>` check the goal's branches and registered
+worktrees before marking it done. The project's checked-out branch and the default branch
+on `origin` serve as merge targets, using their local and remote-tracking refs.
+Every goal branch must be merged into one of those refs, and the worktrees must
+be clean. Goal removes each worktree and deletes its local branch with
+`git branch -d` before recording completion. If a check or cleanup fails, the
+goal stays open and reports the blocker. Squash merges generally leave the
+original commits outside the base's ancestry.
+
 Inside a goal session, press `Alt+g` to return to the goal window, `Alt+e`
 for code, or `Alt+n` for notes. The code and notes shortcuts reuse their
 editor windows. `Alt+e` asks for a project folder if one cannot be inferred.
@@ -167,6 +176,10 @@ going 10 minutes without tmux input pauses the timer. Select a goal and type in
 its session to resume. To change the idle timeout, set `TMGOAL_IDLE_SECONDS` in
 the server environment before starting tmux. Time history is stored in
 `goals/.timing.json` in the wiki.
+
+Use `tmgoal list --json` to get the listed goals with their total tracked time
+in `spent_seconds`, including any active time. `--date YYYY-MM-DD` selects the
+diary date. The time total covers all work on each goal.
 
 Goal sessions have a second status row with timer state, time until due,
 elapsed time against budget, and the count of completed goals linked from

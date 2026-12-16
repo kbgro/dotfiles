@@ -17,9 +17,10 @@ import time
 
 sys.dont_write_bytecode = True
 from tmgoal_docs import share_project_docs
-from tmgoal_project import (base_commit, default_base, existing_worktree, goal_branch, project_debug_processes,
-                            project_for_area, project_runner, project_tool, projects_directory, provision_worktree,
-                            registered_worktrees, resolve_project, worktree_environment)
+from tmgoal_project import (base_commit, clean_goal_worktrees, default_base, existing_worktree, goal_branch,
+                            project_debug_processes, project_for_area, project_runner, project_tool,
+                            projects_directory, provision_worktree, registered_worktrees, resolve_project,
+                            worktree_environment)
 from tmgoal_timing import Client, Timing, foreground_client, write_text
 
 
@@ -442,21 +443,29 @@ def open_goal_editor(tmux, session, goal, editor, checkout):
         name, option = "code", "@goal-code-path"
         directory, path, argument = checkout, checkout, "."
 
-    windows = subprocess.run(
-        [*tmux, "list-windows", "-t", session, "-F", f"#{{window_id}}\t#{{{option}}}"],
+    panes = subprocess.run(
+        [*tmux, "list-panes", "-s", "-t", session, "-F",
+         f"#{{window_id}}\t#{{window_name}}\t#{{{option}}}\t#{{pane_start_path}}\t#{{pane_current_path}}"],
         check=True, capture_output=True, text=True,
     ).stdout.splitlines()
-    for line in windows:
-        window, _, existing_path = line.partition("\t")
+    restored_window = None
+    for line in panes:
+        window, window_name, existing_path, start_path, current_path = line.split("\t", 4)
         if existing_path == str(path):
             return window
+        # Older snapshots restore the name and pane directories without the editor tag.
+        if restored_window is None and not existing_path and window_name == name:
+            if str(directory) in (start_path, current_path):
+                restored_window = window
 
-    result = subprocess.run(
-        [*tmux, "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"{session}:",
-         "-n", name, "-c", str(directory), *editor, argument],
-        check=True, capture_output=True, text=True,
-    )
-    window = result.stdout.strip()
+    window = restored_window
+    if window is None:
+        result = subprocess.run(
+            [*tmux, "new-window", "-d", "-P", "-F", "#{window_id}", "-t", f"{session}:",
+             "-n", name, "-c", str(directory), *editor, argument],
+            check=True, capture_output=True, text=True,
+        )
+        window = result.stdout.strip()
     subprocess.run(
         [*tmux, "set-option", "-w", "-t", window, option, str(path)],
         check=True, capture_output=True, text=True,
@@ -834,6 +843,31 @@ def delete_goal(wiki, goal_id):
             goal.save()
 
 
+def complete_goal(wiki, goal_id, day):
+    goal = wiki.all_goals().get(goal_id)
+    if goal is None:
+        raise ValueError(f"No goal with ID {goal_id}.")
+    with (goal.page.parent / ".worktree.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with wiki.locked():
+            goal = wiki.all_goals().get(goal_id)
+            if goal is None:
+                raise ValueError(f"No goal with ID {goal_id}.")
+            project = goal_project(wiki, goal)
+            try:
+                if not goal.page.parent.name.startswith(f"{goal.id}-"):
+                    raise ValueError(f"The goal ID does not match its folder: {goal.page.parent.name}.")
+                if (goal.page.parent / ".worktree-setup").exists():
+                    raise ValueError("Worktree setup is still pending.")
+                messages = clean_goal_worktrees(resolve_project(project, wiki.root), goal.id) if project else []
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                detail = getattr(error, "stderr", None) or str(error)
+                raise ValueError(f"Could not mark goal {goal_id} done.\n{detail.strip()}") from error
+            goal.metadata.setdefault("completed_on", str(day))
+            goal.save()
+            return messages
+
+
 def picker(wiki, client, attach=False):
     attach = attach and not client
     while True:
@@ -856,12 +890,14 @@ def picker(wiki, client, attach=False):
                 if open_goal_code(wiki, selected, client=client, interactive=True, attach=attach):
                     return
                 continue
+            if key == "ctrl-d":
+                messages = complete_goal(wiki, goal_id, day)
+                if messages:
+                    print("\n".join(messages))
+                    input("Press Enter to return to Goals.")
+                continue
             with wiki.locked():
                 goal = wiki.all_goals()[goal_id]
-                if key == "ctrl-d":
-                    goal.metadata.setdefault("completed_on", str(day))
-                    goal.save()
-                    continue
                 target = open_goal(wiki, goal, client=client, edit=key == "ctrl-e")
             if attach:
                 attach_goal(target)
@@ -912,6 +948,7 @@ def main():
         add.add_argument(f"--{field}", required=True)
     listing = commands.add_parser("list")
     listing.add_argument("--date", type=date.fromisoformat, default=date.today())
+    listing.add_argument("--json", action="store_true", help="show goals and tracked time as JSON")
     for command in ("done", "delete", "restore"):
         commands.add_parser(command).add_argument("id")
     terminal = commands.add_parser("terminal", help="show a goal's floating terminal in tmux")
@@ -965,6 +1002,10 @@ def main():
     if args.command == "delete":
         delete_goal(wiki, args.id)
         return
+    if args.command == "done":
+        for message in complete_goal(wiki, args.id, date.today()):
+            print(message)
+        return
     with wiki.locked():
         if args.command == "add":
             goal = wiki.add(args.title, args.area, args.due, args.budget, args.done_when, args.id, args.branch_type)
@@ -974,11 +1015,25 @@ def main():
             now = datetime.now().astimezone()
             now_seconds = int(now.timestamp())
             timing, idle = wiki.read_timing(now_seconds)
+            records = []
             for goal in wiki.today(args.date):
                 status, spent, last = goal_timing(goal, timing, now_seconds, idle)
+                if args.json:
+                    records.append({
+                        "id": goal.id,
+                        "title": goal.title,
+                        "status": status,
+                        "deadline": goal.metadata["deadline"],
+                        "spent_seconds": spent,
+                        "budget_minutes": int(goal.metadata["budget_minutes"]),
+                        "last_worked": last,
+                    })
+                    continue
                 budget = display_duration(goal.metadata["budget_minutes"])
                 used = f"{display_elapsed(spent)} / {budget}"
                 print(f"{goal.id}\t{goal.title}\t{status}\t{goal.due(now)}\t{used}\t{last}")
+            if args.json:
+                print(json.dumps(records, ensure_ascii=False))
         elif args.command == "restore":
             goal = wiki.all_goals(include_deleted=True).get(args.id)
             if goal is None or not goal.deleted_on:
@@ -989,10 +1044,7 @@ def main():
             goal = wiki.all_goals().get(args.id)
             if goal is None:
                 raise ValueError(f"No goal with ID {args.id}.")
-            if args.command == "done":
-                goal.metadata.setdefault("completed_on", str(date.today()))
-                goal.save()
-            elif args.command == "run":
+            if args.command == "run":
                 run_goal_project(wiki, goal, args.client, args.socket)
             elif args.command == "open-shell":
                 open_goal_shell(wiki, goal, args.client, args.socket)

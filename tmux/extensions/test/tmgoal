@@ -66,6 +66,79 @@ class GoalTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in (self.wiki / "goals").glob("local-*")),
                          ["local-001-research-queuing", "local-002-research-logging"])
 
+    def test_done_waits_for_all_goal_branches_to_merge_and_worktrees_to_be_clean(self):
+        projects = self.wiki / "projects"
+        project = projects / "ExampleApp"
+        project.mkdir(parents=True)
+        self.env["TMGOAL_PROJECTS_DIR"] = str(projects)
+        worktrees = projects / "ExampleApp-wt"
+
+        def git(checkout, *args, check=True):
+            return subprocess.run(["git", "-C", str(checkout), *args], check=check,
+                                  capture_output=True, text=True)
+
+        git(project, "init", "-qb", "develop")
+        git(project, "config", "user.name", "Goal Test")
+        git(project, "config", "user.email", "goal@example.invalid")
+        git(project, "commit", "--allow-empty", "-qm", "Initial commit")
+        page = Path(self.goal("add", "--id", "4107", "--area", "ExampleApp", "--due", "6h",
+                              "--budget", "1h", "--done-when", "Verified", "Review").strip())
+        merged = worktrees / "4107"
+        dirty = worktrees / "4107-dirty"
+        unmerged = worktrees / "4107-unmerged"
+        other = worktrees / "41070"
+        for checkout, branch in ((merged, "feature/4107-review"), (dirty, "fix/4107-dirty"),
+                                 (unmerged, "feature/4107-unmerged"), (other, "feature/41070-other")):
+            git(project, "worktree", "add", "-qb", branch, str(checkout))
+        git(merged, "commit", "--allow-empty", "-qm", "Merged remotely")
+        git(unmerged, "commit", "--allow-empty", "-qm", "Published but unmerged")
+        git(project, "branch", "feature/4107-without-worktree", "feature/4107-unmerged")
+        git(project, "remote", "add", "origin", str(project))
+        git(project, "update-ref", "refs/remotes/origin/develop", "feature/4107-review")
+        for branch in ("feature/4107-review", "feature/4107-unmerged"):
+            git(project, "update-ref", f"refs/remotes/origin/{branch}", branch)
+            git(project, "branch", f"--set-upstream-to=origin/{branch}", branch)
+        (dirty / "unfinished.txt").write_text("Keep this file")
+
+        fzf = self.wiki / "fzf"
+        fzf.write_text(
+            "#!/bin/sh\n"
+            'if [ -e "$VIMWIKI_PATH/picker-called" ]; then exit 130; fi\n'
+            'touch "$VIMWIKI_PATH/picker-called"\n'
+            "printf 'ctrl-d\\n4107\\tgoal\\n'\n"
+        )
+        fzf.chmod(0o755)
+        self.env["PATH"] = f"{self.wiki}:{self.env['PATH']}"
+        result = self.run_goal("picker", input="\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Could not mark goal 4107 done.", result.stderr)
+        self.assertIn("feature/4107-unmerged is not merged into a project base", result.stderr)
+        self.assertIn("feature/4107-without-worktree is not merged into a project base", result.stderr)
+        self.assertIn(str(dirty), result.stderr)
+        self.assertTrue(merged.is_dir())
+        self.assertTrue(unmerged.is_dir())
+        self.assertEqual((dirty / "unfinished.txt").read_text(), "Keep this file")
+        self.assertNotIn('"completed_on"', page.read_text())
+
+        git(project, "update-ref", "refs/remotes/origin/main", "feature/4107-unmerged")
+        git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        result = self.run_goal("done", "4107")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{dirty} has uncommitted or untracked changes", result.stderr)
+        self.assertNotIn('"completed_on"', page.read_text())
+        self.assertTrue(merged.is_dir())
+        (dirty / "unfinished.txt").unlink()
+        output = self.goal("done", "4107")
+        for path, branch in ((merged, "feature/4107-review"), (dirty, "fix/4107-dirty"),
+                             (unmerged, "feature/4107-unmerged")):
+            self.assertIn(f"Deleted local branch {branch}", output)
+            self.assertFalse(path.exists())
+            self.assertEqual(git(project, "branch", "--list", branch).stdout, "")
+        self.assertTrue(git(project, "branch", "-r", "--list", "origin/feature/4107-review").stdout)
+        self.assertEqual(git(project, "branch", "--list", "feature/4107-without-worktree").stdout, "")
+        self.assertTrue(other.is_dir())
+        self.assertIn(f'"completed_on": "{date.today()}"', page.read_text())
+
     def test_ctrl_n_saves_the_selected_branch_type(self):
         fzf = self.wiki / "fzf"
         fzf.write_text(
@@ -184,6 +257,27 @@ class GoalTests(unittest.TestCase):
         half_spent = self.goal("status", "--styled", "4107")
         self.assertIn("━━━━────", re.sub(r"#\[[^\]]+\]", "", half_spent))
 
+    def test_json_list_includes_completed_intervals_and_active_time(self):
+        for goal_id in ("4107", "4200"):
+            self.goal("add", "--id", goal_id, "--due", "6h", "--budget", "1h",
+                      "--done-when", "Verified", f"Work item {goal_id}")
+        now = int(time.time())
+        timing = {
+            "goals": {"4107": {"intervals": [[now - 300, now - 240]], "last_worked": now - 100}},
+            "active": {"goal": "4107", "client": "test", "start": now - 200, "activity": now - 100},
+            "observed": now,
+            "idle_seconds": 60,
+        }
+        (self.wiki / "goals/.timing.json").write_text(json.dumps(timing))
+
+        goals = {goal["id"]: goal for goal in json.loads(self.goal("list", "--json"))}
+
+        self.assertEqual(goals["4107"]["spent_seconds"], 220)
+        self.assertEqual(goals["4107"]["budget_minutes"], 60)
+        self.assertEqual(goals["4107"]["last_worked"], now - 100)
+        self.assertEqual(goals["4200"]["spent_seconds"], 0)
+        self.assertIsNone(goals["4200"]["last_worked"])
+
     def test_open_reuses_session_and_keeps_goal_as_starting_directory(self):
         tmux_socket = str(self.wiki / "tmux.sock")
         tmux = ["tmux", "-S", tmux_socket, "-f", "/dev/null"]
@@ -290,8 +384,18 @@ class GoalTests(unittest.TestCase):
         self.assertEqual((worktree_docs / "designs").read_text(), "file in the way")
         (worktree_docs / "designs").unlink()
 
-        for goal_id in ("4107", "4107"):
-            self.goal("open-code", goal_id, "--socket", tmux_socket)
+        self.goal("open-code", "4107", "--socket", tmux_socket)
+        code = "goals/4107-work-item-4107:code"
+        window_id = subprocess.check_output(
+            [*tmux, "display-message", "-p", "-t", code, "#{window_id}"], text=True,
+        )
+        # Older snapshots recreated the window without the worktree tag.
+        subprocess.run([*tmux, "set-option", "-wu", "-t", code, "@goal-code-path"], check=True)
+        self.goal("open-code", "4107", "--socket", tmux_socket)
+        self.assertEqual(subprocess.check_output(
+            [*tmux, "list-windows", "-t", "goals/4107-work-item-4107", "-F",
+             "#{?@goal-code-path,#{window_id},}"], text=True,
+        ).strip(), window_id.strip())
         missing_base = self.run_goal("open-code", "4200", "--socket", tmux_socket)
         self.assertNotEqual(missing_base.returncode, 0)
         self.assertIn("Pass --base", missing_base.stderr)

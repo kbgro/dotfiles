@@ -1,7 +1,8 @@
-"""Find and provision a goal's Git worktree."""
+"""Find, provision, and clean up a goal's Git worktrees."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -66,6 +67,85 @@ def existing_worktree(project, goal_id):
     if not worktree.is_dir() or worktree.resolve() not in registered:
         raise ValueError(f"The path exists but is not a registered worktree for {project.name}: {worktree}")
     return worktree.resolve()
+
+
+def clean_goal_worktrees(project, goal_id):
+    git = ["git", "-C", str(project)]
+    parent = worktree_path(project, goal_id).parent
+    associated_branch = re.compile(
+        rf"refs/heads/(?:goals/{re.escape(goal_id)}|(?:feature|fix|chore|release)/{re.escape(goal_id)}-.+)"
+    )
+    bases = []
+    for symbolic_ref in ("HEAD", "refs/remotes/origin/HEAD"):
+        ref = subprocess.run([*git, "symbolic-ref", "--quiet", symbolic_ref],
+                             capture_output=True, text=True).stdout.strip()
+        if ref.startswith("refs/heads/"):
+            bases.extend((ref, "refs/remotes/origin/" + ref.removeprefix("refs/heads/")))
+        elif ref.startswith("refs/remotes/origin/"):
+            bases.extend((ref, "refs/heads/" + ref.removeprefix("refs/remotes/origin/")))
+    bases = [ref for ref in dict.fromkeys(bases)
+             if not associated_branch.fullmatch(ref.replace("refs/remotes/origin/", "refs/heads/", 1))]
+
+    blockers = []
+    goal_worktrees = {}
+    for entry in registered_worktrees(project):
+        path = Path(entry["worktree"])
+        ref = entry.get("branch", "")
+        if path.parent != parent or not (path.name == goal_id or path.name.startswith(f"{goal_id}-")):
+            if associated_branch.fullmatch(ref):
+                blockers.append(f"{ref.removeprefix('refs/heads/')} is checked out at {path}.")
+            continue
+        if not associated_branch.fullmatch(ref) or "locked" in entry or "prunable" in entry:
+            blockers.append(f"{path} is locked, unavailable, or on a different branch.")
+            continue
+        status = subprocess.run(["git", "-C", str(path), "status", "--porcelain", "--untracked-files=all"],
+                                check=True, capture_output=True, text=True)
+        if status.stdout:
+            blockers.append(f"{path} has uncommitted or untracked changes.")
+        goal_worktrees[ref] = path
+
+    # Include goal branches left behind if a previous cleanup removed their worktree first.
+    refs = subprocess.check_output([*git, "for-each-ref", "--format=%(refname)", "refs/heads"],
+                                   text=True).splitlines()
+    planned = []
+    for ref in filter(associated_branch.fullmatch, refs):
+        branch = ref.removeprefix("refs/heads/")
+        base = next((base for base in bases if subprocess.run(
+            [*git, "merge-base", "--is-ancestor", ref, base], capture_output=True
+        ).returncode == 0), None)
+        if base is None:
+            blockers.append(f"{branch} is not merged into a project base.")
+            continue
+
+        merge_key = f"branch.{branch}.merge"
+        merge_refs = subprocess.run([*git, "config", "--get-all", merge_key],
+                                    capture_output=True, text=True).stdout.splitlines()
+        # Give branch -d the verified base as its upstream for this invocation.
+        # Git otherwise checks an existing upstream (which can be the published goal branch) or HEAD.
+        source = merge_refs[0] if merge_refs else "refs/heads/tmgoal-base"
+        delete_git = [*git, "-c", f"branch.{branch}.remote=tmgoal-cleanup",
+                      "-c", f"remote.tmgoal-cleanup.fetch={source}:{base}"]
+        if not merge_refs:
+            delete_git.extend(("-c", f"{merge_key}={source}"))
+        upstream = subprocess.run([*delete_git, "rev-parse", "--symbolic-full-name", f"{branch}@{{upstream}}"],
+                                  capture_output=True, text=True)
+        if upstream.stdout.strip() != base:
+            blockers.append(f"Git could not use {base} to safely delete {branch}.")
+            continue
+        planned.append((goal_worktrees.get(ref), delete_git, branch, base))
+    if blockers:
+        raise ValueError("\n".join(blockers))
+
+    messages = []
+    for path, delete_git, branch, base in planned:
+        if path is not None:
+            subprocess.run([*git, "worktree", "remove", "--", str(path)],
+                           check=True, capture_output=True, text=True)
+            messages.append(f"Removed {path}.")
+        subprocess.run([*delete_git, "branch", "-d", "--", branch],
+                       check=True, capture_output=True, text=True)
+        messages.append(f"Deleted local branch {branch} (merged into {base}).")
+    return messages
 
 
 def branch_exists(project, branch):

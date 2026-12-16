@@ -12,7 +12,7 @@ trap 'tmux kill-server 2>/dev/null || true; rm -rf -- "$WORK"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 start() { tmux -f /dev/null new-session -d -s "$1" -x 120 -y 40 -c "$WORK" \; set -g default-command 'sleep 600'; }
-shape() { tmux list-panes -a -F '#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_index}|#{pane_active}|#{pane_width}x#{pane_height}|#{pane_current_path}' | grep -v '^keep|' | sort; }
+shape() { tmux list-panes -a -F '#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_index}|#{pane_active}|#{pane_width}x#{pane_height}|#{pane_current_path}|#{@goal-code-path}|#{@goal-notes-path}' | grep -v '^keep|' | sort; }
 
 mkdir -p "$WORK/a" "$WORK/b" "$WORK/c"
 start 'proj/one'
@@ -20,6 +20,8 @@ tmux rename-window -t 'proj/one:0' editor
 tmux split-window -h -t 'proj/one:0' -c "$WORK/a"
 tmux split-window -v -t 'proj/one:0.1' -c "$WORK/b"
 tmux new-window -t 'proj/one' -n logs -c "$WORK/c"
+tmux set -w -t 'proj/one:0' @goal-code-path "$WORK/worktree directory"
+tmux set -w -t 'proj/one:logs' @goal-notes-path "$WORK/goal notes/index.md"
 tmux new-session -d -s two -c "$WORK/b"
 tmux select-window -t 'proj/one:0'; tmux select-pane -t 'proj/one:0.1'
 sleep 0.3

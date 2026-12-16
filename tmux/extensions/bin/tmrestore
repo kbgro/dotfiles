@@ -15,7 +15,7 @@ tmux set -g @tmrestored 1 # lets tmsave --auto start saving
 
 declare -A state=() win=() layout=() last=() # state[session]: made|skip; win["session<TAB>index"]: new target
 active_windows=() active_panes=()
-while IFS=$'\t' read -r s widx wname wauto wactive ww wh wlayout pidx pactive path cmd; do
+while IFS=$'\t' read -r s widx wname wauto wactive ww wh wlayout pidx pactive path cmd editor; do
     [[ ${state[$s]:-} == skip ]] && continue
     [[ -d $path ]] || path=$HOME
     key="$s"$'\t'"$widx"
@@ -30,6 +30,10 @@ while IFS=$'\t' read -r s widx wname wauto wactive ww wh wlayout pidx pactive pa
         win[$key]="=$s:${out%% *}"
         layout[${win[$key]}]=$wlayout
         [[ $wauto == 1 ]] && tmux set -w -t "${win[$key]}" automatic-rename on # -n turned it off
+        case "$editor" in
+            code:*) tmux set -w -t "${win[$key]}" @goal-code-path "${editor#code:}" ;;
+            notes:*) tmux set -w -t "${win[$key]}" @goal-notes-path "${editor#notes:}" ;;
+        esac
         [[ $wactive == 1 ]] && active_windows+=("${win[$key]}")
     else
         # split the window's last pane so panes keep their saved order

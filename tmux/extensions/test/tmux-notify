@@ -25,4 +25,35 @@ _TMUX_COMMAND_STARTED=$((SECONDS - 5))
 bell=$(_tmux_command_notify)
 [[ -z "$bell" ]] || fail 'command outside tmux emitted a bell'
 
+BELL_NOTIFY="$ROOT/tmux/extensions/bin/tmux-bell-notify"
+stub_dir=$(mktemp -d)
+trap 'rm -r -- "$stub_dir"' EXIT
+export PATH="$stub_dir:$PATH" NOTIFY_ARGS="$stub_dir/notify-args"
+
+cat > "$stub_dir/tmux" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${CLIENT_FLAGS:-attached}"
+EOF
+cat > "$stub_dir/gdbus" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$NOTIFY_ARGS"
+if [[ ${BUS_UNAVAILABLE:-0} == 1 ]]; then
+    printf 'Error connecting to the session bus\n' >&2
+    exit 1
+fi
+EOF
+chmod +x "$stub_dir/tmux" "$stub_dir/gdbus"
+
+output=$(BUS_UNAVAILABLE=1 "$BELL_NOTIFY" daniel/dotfiles 1 codex 1 2>&1) || \
+    fail 'bell hook failed without a session bus'
+[[ -z "$output" ]] || fail 'bell hook reported an unavailable session bus'
+
+: > "$NOTIFY_ARGS"
+CLIENT_FLAGS=attached,focused "$BELL_NOTIFY" daniel/dotfiles 1 codex 1
+[[ ! -s "$NOTIFY_ARGS" ]] || fail 'bell hook notified for a focused active window'
+
+"$BELL_NOTIFY" daniel/dotfiles 1 codex 0
+grep -Fxq '🔔 daniel/dotfiles:1' "$NOTIFY_ARGS" || fail 'desktop notification omitted the session and window index'
+grep -Fxq 'codex' "$NOTIFY_ARGS" || fail 'desktop notification omitted the window name'
+
 printf 'tmux notify tests passed\n'
