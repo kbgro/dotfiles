@@ -12,6 +12,7 @@ usage() {
         '  devbox list' \
         '  devbox show  <machine>' \
         '  devbox halt  <machine>' \
+        '  devbox reload <machine>' \
         '  devbox ssh  <machine>' \
         '  devbox destroy  <machine>' \
         '  devbox status  <machine>' \
@@ -46,6 +47,7 @@ load_machine() {
     MACHINE_PROVIDER=""
     MACHINE_CPUS=""
     MACHINE_MEMORY_MB=""
+    MACHINE_IP=""
 
     while IFS=': ' read -r key value; do
         value="${value%$'\r'}"
@@ -56,6 +58,7 @@ load_machine() {
             provider)  MACHINE_PROVIDER="$value" ;;
             cpus)      MACHINE_CPUS="$value" ;;
             memory_mb) MACHINE_MEMORY_MB="$value" ;;
+            ip)        MACHINE_IP="$value" ;;
         esac
     done < "$file"
 
@@ -66,7 +69,8 @@ load_machine() {
           -z "$MACHINE_PROVIDER" ||
           ! "$MACHINE_PROVIDER" =~ ^[a-zA-Z0-9_-]+$ ||
           ! "$MACHINE_CPUS" =~ ^[1-9][0-9]*$ ||
-          ! "$MACHINE_MEMORY_MB" =~ ^[1-9][0-9]*$ ]]; then
+          ! "$MACHINE_MEMORY_MB" =~ ^[1-9][0-9]*$ ||
+          ( -n "$MACHINE_IP" && ! "$MACHINE_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ) ]]; then
         printf 'Invalid machine definition: %s\n' "$file" >&2
         return 1
     fi
@@ -124,6 +128,9 @@ Vagrant.configure("2") do |config|
   config.vm.box = "$MACHINE_BOX"
   config.vm.hostname = "$MACHINE_NAME"
   config.vm.synced_folder ".", "/vagrant", disabled: true
+$(if [[ -n "$MACHINE_IP" ]]; then
+    printf '  config.vm.network "private_network", ip: "%s", libvirt__network_name: "default"\n' "$MACHINE_IP"
+fi)
 
   config.vm.provider :libvirt do |libvirt|
     libvirt.driver = "kvm"
@@ -215,6 +222,30 @@ up_machine() {
     (
         cd -- "$runtime_dir"
         vagrant up --provider="$MACHINE_PROVIDER"
+    )
+}
+
+reload_machine() {
+    local requested="$1"
+    local runtime_dir="$RUNTIME_DIR/machines/$requested"
+    local vagrantfile="$runtime_dir/Vagrantfile"
+
+    load_machine "$requested" || return $?
+
+    if [[ ! -f "$vagrantfile" ]]; then
+        printf 'Not initialized: %s\n' "$requested" >&2
+        printf 'Run: devbox init %s\n' "$requested" >&2
+        return 1
+    fi
+
+    if ! command -v vagrant >/dev/null 2>&1; then
+        printf 'Vagrant is not installed or is not on PATH.\n' >&2
+        return 1
+    fi
+
+    (
+        cd -- "$runtime_dir" || exit 1
+        vagrant reload
     )
 }
 
@@ -382,6 +413,10 @@ main() {
         up)
             (($# == 2)) || { usage >&2; return 2; }
             up_machine "$2"
+            ;;
+        reload)
+            (($# == 2)) || { usage >&2; return 2; }
+            reload_machine "$2"
             ;;
         setup)
             (($# == 2)) || { usage >&2; return 2; }

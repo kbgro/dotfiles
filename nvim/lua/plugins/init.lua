@@ -115,4 +115,10 @@ vim.pack.add({
   "https://github.com/vimwiki/vimwiki",
 })
 
+-- Markdown
+--
+vim.pack.add({
+  "https://github.com/kevalin/mermaid.nvim",
+})
+
 require("configs.docs")

@@ -1,5 +1,6 @@
 name: agent-01
 box: boxforge/debian13
 provider: libvirt
-cpus: 4
-memory_mb: 6144
+cpus: 10
+memory_mb: 9162
+ip: 192.168.122.136

@@ -161,6 +161,23 @@ fall list
 
 Choose and install guest packages from the SSH session, for example `fall install core`.
 
+To SSH to `agent-01` directly from the laptop without exposing host SSH:
+
+```sh
+devbox init agent-01 --force
+devbox up agent-01
+sudo ~/dotfiles/rdp/setup-devbox-ssh.sh
+```
+
+On the laptop, add the libvirt route and connect to the guest:
+
+```sh
+sudo ip route add 192.168.122.0/24 via 192.168.100.5
+ssh vagrant@192.168.122.136
+```
+
+Add the laptop's public SSH key to `~/.ssh/authorized_keys` in the guest first if it is not already there.
+
 Adjust the paths as needed for your environment.
 
 ## Notes

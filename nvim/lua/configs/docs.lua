@@ -65,3 +65,5 @@ vim.api.nvim_create_autocmd('BufNewFile', {
     vim.api.nvim_buf_set_lines(event.buf, 0, -1, false, lines)
   end,
 })
+
+require("mermaid").setup()

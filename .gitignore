@@ -7,3 +7,4 @@ opencode/service.json
 tmp/
 nvim.log
 /nvim/report-template.md
+rdp/
